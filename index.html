@@ -522,15 +522,10 @@
       } catch (e) {}
     })();
 
-    async function purgeDemoRowsFromCloud() {
-      if (!sb) return;
-      try {
-        await sb.from('orders').delete().ilike('customer_name', '%سارة المنصور%');
-        await sb.from(DB_TABLES.EMPLOYEES).delete().in('emp_code', ['AW-101', 'AW-102']);
-        await sb.from(DB_TABLES.EXPENSES).delete().in('title', ['EXP-101', 'EXP-102']);
-      } catch (e) {}
-    }
-
+async function purgeDemoRowsFromCloud() {
+  // تم إيقاف الحذف التلقائي عند التحميل لحماية البيانات السحابية من المسح غير المقصود
+  return;
+}
     async function uploadFileToSupabaseStorage(file, folder = 'general') {
       if (!sb) throw new Error('Supabase client not initialized');
       const ext = (file.name && file.name.includes('.')) ? file.name.split('.').pop().toLowerCase() : 'bin';
@@ -1025,27 +1020,44 @@ function isGeneralManagerUser(user = state.currentUser) {
       } catch (e) {}
     }
 
-    function persistAppState() {
-      state.categories = state.categories.map((c, idx) => ({
-        ...c,
-        id: ensureUuid(c.id, `awsa-cat-${idx}`)
-      }));
-      const validCatIds = new Set(state.categories.map((c) => c.id));
-      const fallbackCatId = state.categories[0] ? state.categories[0].id : ensureUuid('cat-general', 'awsa-cat-general');
+function persistAppState(options = {}) {
+  const syncCloud = options && options.syncCloud === true;
 
-      state.products = state.products.map((p, idx) => {
-        const normCatId = validCatIds.has(ensureUuid(p.categoryId)) ? ensureUuid(p.categoryId) : fallbackCatId;
-        return {
-          ...p,
-          id: ensureUuid(p.id, `awsa-prod-${idx}`),
-          categoryId: normCatId
-        };
-      });
+  if (Array.isArray(state.categories) && state.categories.length > 0) {
+    state.categories = state.categories.map((c, idx) => ({
+      ...c,
+      id: ensureUuid(c.id, `awsa-cat-${idx}`)
+    }));
+  } else if (!Array.isArray(state.categories)) {
+    state.categories = [];
+  }
 
-      saveLocalDataSnapshot();
-      syncAllStateToCloud();
-    }
+  const validCatIds = new Set(state.categories.map((c) => c.id));
+  const fallbackCatId = state.categories[0]
+    ? state.categories[0].id
+    : ensureUuid('cat-general', 'awsa-cat-general');
 
+  if (Array.isArray(state.products) && state.products.length > 0) {
+    state.products = state.products.map((p, idx) => {
+      const prodUuid = ensureUuid(p.id, `awsa-prod-${idx}`);
+      const cid = ensureUuid(p.categoryId);
+      const normCatId = validCatIds.has(cid) ? cid : fallbackCatId;
+      return {
+        ...p,
+        id: prodUuid,
+        categoryId: normCatId
+      };
+    });
+  } else if (!Array.isArray(state.products)) {
+    state.products = [];
+  }
+
+  saveLocalDataSnapshot();
+
+  if (syncCloud && typeof syncAllStateToCloud === 'function') {
+    syncAllStateToCloud();
+  }
+}
     // =========================================================
     // المطابقة المباشرة والموثوقة مع الجداول الستة في Supabase
     // =========================================================
@@ -1377,62 +1389,51 @@ const rows = state.debts.map((d, idx) => { const { remaining_amount, status, ...
     }
 
 async function syncProductsToCloud() {
-      if (!sb) return;
-      try {
-        const validCatIds = new Set(state.categories.map((c) => ensureUuid(c.id)));
-        const fallbackCatId = state.categories[0] ? ensureUuid(state.categories[0].id) : ensureUuid('cat-general', 'awsa-cat-general');
+  if (!sb) return;
+  try {
+    const categoriesList = Array.isArray(state.categories) ? state.categories : [];
+    const productsList = Array.isArray(state.products) ? state.products : [];
+    if (productsList.length === 0) return;
 
-        const activeProdIds = new Set(state.products.map((p, idx) => ensureUuid(p.id, `awsa-prod-${idx}`)));
-        try {
-          const { data: existingRows, error: fetchErr } = await sb.from('products').select('id');
-          if (!fetchErr && Array.isArray(existingRows)) {
-            const staleIds = existingRows
-              .map((r) => String(r.id))
-              .filter((id) => !activeProdIds.has(id));
-            if (staleIds.length > 0) {
-              const { error: delErr } = await sb.from('products').delete().in('id', staleIds);
-              if (delErr) console.warn('Cloud products delete sync warning:', delErr.message);
-            }
-          }
-        } catch (delCatchErr) {
-          console.warn('Cloud products cleanup warning:', delCatchErr.message);
-        }
+    const validCatIds = new Set(categoriesList.map((c) => ensureUuid(c.id)));
+    const fallbackCatId = categoriesList[0]
+      ? ensureUuid(categoriesList[0].id)
+      : ensureUuid('cat-general', 'awsa-cat-general');
 
-        const rows = state.products.map((p, idx) => {
-          const cid = ensureUuid(p.categoryId);
-          const specsText = (p.specificationsAr || p.specificationsEn || '').trim();
-          const formulaText = (p.formulaAr || p.formulaEn || '').trim();
-          return {
-            id: ensureUuid(p.id, `awsa-prod-${idx}`),
-            category_id: validCatIds.has(cid) ? cid : fallbackCatId,
-            sku: p.sku,
-            name_ar: p.nameAr,
-            name_en: p.nameEn || p.nameAr,
-            desc_ar: p.descAr || '',
-            desc_en: p.descEn || p.descAr || '',
-            specifications_ar: specsText || null,
-            specifications_en: (p.specificationsEn || '').trim() || specsText || null,
-            formula_ar: formulaText || null,
-            formula_en: (p.formulaEn || '').trim() || formulaText || null,
-            return_policy_ar: p.returnPolicyAr || '',
-            return_policy_en: p.returnPolicyEn || p.returnPolicyAr || '',
-            price: Number(p.price) || 0,
-            cost_price: Number(p.costPrice) || 0,
-            stock: calcProductTotalStock(p.shades),
-            thumb: p.thumb || '',
-            images: Array.isArray(p.images) ? p.images : [p.thumb],
-            shades: Array.isArray(p.shades) ? p.shades : []
-          };
-        });
-        if (rows.length > 0) {
-          const { error } = await sb.from('products').upsert(rows, { onConflict: 'id' });
-          if (error) console.error('Cloud products sync error:', error);
-        }
-      } catch (e) {
-        console.warn('Cloud products sync warning:', e.message);
-      }
-    }
+    const rows = productsList.map((p, idx) => {
+      const prodUuid = ensureUuid(p.id, `awsa-prod-${idx}`);
+      const cid = ensureUuid(p.categoryId);
+      const specsText = (p.specificationsAr || p.specificationsEn || '').trim();
+      const formulaText = (p.formulaAr || p.formulaEn || '').trim();
+      return {
+        id: prodUuid,
+        category_id: validCatIds.has(cid) ? cid : fallbackCatId,
+        sku: p.sku,
+        name_ar: p.nameAr,
+        name_en: p.nameEn || p.nameAr,
+        desc_ar: p.descAr || '',
+        desc_en: p.descEn || p.descAr || '',
+        specifications_ar: specsText || null,
+        specifications_en: (p.specificationsEn || '').trim() || specsText || null,
+        formula_ar: formulaText || null,
+        formula_en: (p.formulaEn || '').trim() || formulaText || null,
+        return_policy_ar: p.returnPolicyAr || '',
+        return_policy_en: p.returnPolicyEn || p.returnPolicyAr || '',
+        price: Number(p.price) || 0,
+        cost_price: Number(p.costPrice) || 0,
+        stock: calcProductTotalStock(p.shades),
+        thumb: p.thumb || '',
+        images: Array.isArray(p.images) ? p.images : [p.thumb],
+        shades: Array.isArray(p.shades) ? p.shades : []
+      };
+    });
 
+    const { error } = await sb.from('products').upsert(rows, { onConflict: 'id' });
+    if (error) console.error('Cloud products sync error:', error);
+  } catch (e) {
+    console.warn('Cloud products sync warning:', e.message);
+  }
+}
 async function syncStoreAndInvoiceToCloud() {
       if (!sb) return;
       try {
@@ -1759,411 +1760,418 @@ let __awsaNotifiedOrderIds = new Set();
       });
     }
 
-    async function hydrateFromSupabase(options = {}) {
-      if (!sb) return;
-      const forceRender = options.forceRender === true;
-      try {
-        await purgeDemoRowsFromCloud();
+async function hydrateFromSupabase(options = {}) {
+  if (!sb) return;
+  const forceRender = options.forceRender === true;
+  try {
+    if (typeof purgeDemoRowsFromCloud === 'function') {
+      await purgeDemoRowsFromCloud();
+    }
 
-        const [
-          catRes,
-          prodRes,
-          tplRes,
-          storeRes,
-          bannersRes,
-          usersRes,
-          ordRes,
-          ordItemsRes,
-          empRes,
-          expRes,
-          debtsRes,
-          debtPayRes,
-          purRes
-        ] = await Promise.all([
-          safeSupabaseQuery(sb.from('categories').select('*')),
-          safeSupabaseQuery(sb.from('products').select('*')),
-          safeSupabaseQuery(sb.from('erp_invoice_template').select('*').eq('id', 'default').maybeSingle()),
-          safeSupabaseQuery(sb.from('erp_store_settings').select('*').eq('id', 'default').maybeSingle()),
-          safeSupabaseQuery(sb.from(DB_TABLES.STORE_BANNERS).select('*').order('sort_order', { ascending: true })),
-          safeSupabaseQuery(sb.from(DB_TABLES.STAFF_USERS).select('*')),
-          safeSupabaseQuery(sb.from('orders').select('*').order('created_at', { ascending: false })),
-          safeSupabaseQuery(sb.from('order_items').select('*').order('created_at', { ascending: true })),
-          safeSupabaseQuery(sb.from(DB_TABLES.EMPLOYEES).select('*').order('created_at', { ascending: false })),
-          safeSupabaseQuery(sb.from(DB_TABLES.EXPENSES).select('*').order('created_at', { ascending: false })),
-          safeSupabaseQuery(sb.from(DB_TABLES.DEBTS_LEDGER).select('*').order('created_at', { ascending: false })),
-          safeSupabaseQuery(sb.from(DB_TABLES.DEBT_PAYMENTS).select('*').order('created_at', { ascending: true })),
-          safeSupabaseQuery(sb.from('purchases').select('*').order('invoice_date', { ascending: false }).order('created_at', { ascending: false }))
-        ]);
+    const [
+      catRes,
+      prodRes,
+      tplRes,
+      storeRes,
+      bannersRes,
+      usersRes,
+      ordRes,
+      ordItemsRes,
+      empRes,
+      expRes,
+      debtsRes,
+      debtPayRes,
+      purRes
+    ] = await Promise.all([
+      safeSupabaseQuery(sb.from('categories').select('*')),
+      safeSupabaseQuery(sb.from('products').select('*')),
+      safeSupabaseQuery(sb.from('erp_invoice_template').select('*').eq('id', 'default').maybeSingle()),
+      safeSupabaseQuery(sb.from('erp_store_settings').select('*').eq('id', 'default').maybeSingle()),
+      safeSupabaseQuery(sb.from(DB_TABLES.STORE_BANNERS).select('*').order('sort_order', { ascending: true })),
+      safeSupabaseQuery(sb.from(DB_TABLES.STAFF_USERS).select('*')),
+      safeSupabaseQuery(sb.from('orders').select('*').order('created_at', { ascending: false })),
+      safeSupabaseQuery(sb.from('order_items').select('*').order('created_at', { ascending: true })),
+      safeSupabaseQuery(sb.from(DB_TABLES.EMPLOYEES).select('*').order('created_at', { ascending: false })),
+      safeSupabaseQuery(sb.from(DB_TABLES.EXPENSES).select('*').order('created_at', { ascending: false })),
+      safeSupabaseQuery(sb.from(DB_TABLES.DEBTS_LEDGER).select('*').order('created_at', { ascending: false })),
+      safeSupabaseQuery(sb.from(DB_TABLES.DEBT_PAYMENTS).select('*').order('created_at', { ascending: true })),
+      safeSupabaseQuery(sb.from('purchases').select('*').order('invoice_date', { ascending: false }).order('created_at', { ascending: false }))
+    ]);
 
-        if (catRes && Array.isArray(catRes.data)) {
-          state.categories = catRes.data.map((c, idx) => ({
-            id: ensureUuid(c.id, `awsa-cat-${idx}`),
-            nameAr: c.name_ar || c.name || 'قسم',
-            nameEn: c.name_en || c.name_ar || 'Category',
-            thumb: c.thumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA'
-          }));
-        }
+    if (catRes && !catRes.error && Array.isArray(catRes.data)) {
+      state.categories = catRes.data.map((c, idx) => ({
+        id: ensureUuid(c.id, `awsa-cat-${idx}`),
+        nameAr: c.name_ar || c.name || 'قسم',
+        nameEn: c.name_en || c.name_ar || 'Category',
+        thumb: c.thumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA'
+      }));
+    }
 
-        if (prodRes && Array.isArray(prodRes.data)) {
-          const prevById = new Map(
-            (state.products || []).map((oldP) => [ensureUuid(oldP.id), oldP])
-          );
+    if (prodRes && !prodRes.error && Array.isArray(prodRes.data)) {
+      const prevById = new Map(
+        (state.products || []).map((oldP) => [ensureUuid(oldP.id), oldP])
+      );
 
-          state.products = prodRes.data.map((p, idx) => {
-            const prodUuid = ensureUuid(p.id, `awsa-prod-${idx}`);
-            const oldP = prevById.get(prodUuid) || {};
+      state.products = prodRes.data.map((p, idx) => {
+        const prodUuid = ensureUuid(p.id, `awsa-prod-${idx}`);
+        const oldP = prevById.get(prodUuid) || {};
 
-            const rawCost = p.cost_price ?? p.costPrice ?? oldP.costPrice ?? 0;
-            const parsedCost = Number(rawCost);
-            const costPrice = Number.isFinite(parsedCost) ? parsedCost : 0;
+        const rawCost = p.cost_price ?? p.costPrice ?? oldP.costPrice ?? 0;
+        const parsedCost = Number(rawCost);
+        const costPrice = Number.isFinite(parsedCost) ? parsedCost : 0;
 
-            const specsAr = String(p.specifications_ar ?? p.specificationsAr ?? oldP.specificationsAr ?? '').trim();
-            const specsEn = String(p.specifications_en ?? p.specificationsEn ?? oldP.specificationsEn ?? specsAr).trim();
+        const specsAr = String(p.specifications_ar ?? p.specificationsAr ?? oldP.specificationsAr ?? '').trim();
+        const specsEn = String(p.specifications_en ?? p.specificationsEn ?? oldP.specificationsEn ?? specsAr).trim();
 
-            const formulaAr = String(p.formula_ar ?? p.formulaAr ?? oldP.formulaAr ?? '').trim();
-            const formulaEn = String(p.formula_en ?? p.formulaEn ?? oldP.formulaEn ?? formulaAr).trim();
+        const formulaAr = String(p.formula_ar ?? p.formulaAr ?? oldP.formulaAr ?? '').trim();
+        const formulaEn = String(p.formula_en ?? p.formulaEn ?? oldP.formulaEn ?? formulaAr).trim();
 
-            const returnPolicyAr = String(p.return_policy_ar ?? p.returnPolicyAr ?? oldP.returnPolicyAr ?? '').trim();
-            const returnPolicyEn = String(p.return_policy_en ?? p.returnPolicyEn ?? oldP.returnPolicyEn ?? returnPolicyAr).trim();
+        const returnPolicyAr = String(p.return_policy_ar ?? p.returnPolicyAr ?? oldP.returnPolicyAr ?? '').trim();
+        const returnPolicyEn = String(p.return_policy_en ?? p.returnPolicyEn ?? oldP.returnPolicyEn ?? returnPolicyAr).trim();
 
-            return {
-              id: prodUuid,
-              categoryId: p.category_id ? ensureUuid(p.category_id) : (state.categories[0] ? state.categories[0].id : ensureUuid('cat-general', 'awsa-cat-general')),
-              sku: p.sku || oldP.sku || 'AWSA-SKU',
-              nameAr: p.name_ar || p.name || oldP.nameAr || 'منتج',
-              nameEn: p.name_en || p.name_ar || oldP.nameEn || 'Product',
-              descAr: p.desc_ar ?? oldP.descAr ?? '',
-              descEn: p.desc_en ?? p.desc_ar ?? oldP.descEn ?? '',
-              specificationsAr: specsAr,
-              specificationsEn: specsEn,
-              formulaAr: formulaAr,
-              formulaEn: formulaEn,
-              returnPolicyAr: returnPolicyAr,
-              returnPolicyEn: returnPolicyEn,
-              price: Number(p.price) || 0,
-              costPrice: costPrice,
-              stock: Number(p.stock) || 0,
-              thumb: p.thumb || oldP.thumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA',
-              images: Array.isArray(p.images) && p.images.length > 0 ? p.images : (Array.isArray(oldP.images) && oldP.images.length > 0 ? oldP.images : [p.thumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA']),
-              shades: Array.isArray(p.shades) && p.shades.length > 0 ? p.shades : (Array.isArray(oldP.shades) && oldP.shades.length > 0 ? oldP.shades : [{ nameAr: 'قياسي', nameEn: 'Standard', hex: '#D4AF37', stock: Number(p.stock) || 0 }])
-            };
-          });
-        }
-
-        if (tplRes && tplRes.data) {
-          const prevTpl = state.invoiceTemplate || {};
-          const syncedTaxNumber = String(tplRes.data.tax_number ?? prevTpl.taxNumber ?? prevTpl.tax_number ?? '').trim();
-          const syncedOptionalNote = String(tplRes.data.optional_note ?? prevTpl.optionalNote ?? prevTpl.optional_note ?? '').trim();
-          state.invoiceTemplate = {
-            logo: tplRes.data.logo || '',
-            companyName: tplRes.data.company_name || DEFAULT_INVOICE_TEMPLATE.companyName,
-            address: tplRes.data.address || '',
-            phone: tplRes.data.phone || '',
-            returnPolicy: tplRes.data.return_policy || DEFAULT_INVOICE_TEMPLATE.returnPolicy,
-            taxNumber: syncedTaxNumber,
-            optionalNote: syncedOptionalNote
-          };
-          if (typeof persistAppState === 'function') {
-            persistAppState();
-          }
-        }
-
-        const cloudCurrencies = (storeRes && storeRes.data && Array.isArray(storeRes.data.currencies) && storeRes.data.currencies.length > 0)
-          ? storeRes.data.currencies
-          : (state.storeSettings && Array.isArray(state.storeSettings.currencies) && state.storeSettings.currencies.length > 0
-            ? state.storeSettings.currencies
-            : [...DEFAULT_CURRENCIES]);
-
-        let resolvedBanners = [];
-        if (bannersRes && Array.isArray(bannersRes.data)) {
-          resolvedBanners = bannersRes.data
-            .filter((b) => b.is_active !== false)
-            .map((b, idx) => ({
-              id: ensureUuid(b.id, `awsa-banner-${idx}`),
-              dbId: ensureUuid(b.id, `awsa-banner-${idx}`),
-              url: b.image_url || '',
-              title: b.subtitle_ar || b.title_ar || `عرض ترويجي #${idx + 1}`,
-              title_ar: b.title_ar || '',
-              title_en: b.title_en || '',
-              subtitle_ar: b.subtitle_ar || '',
-              subtitle_en: b.subtitle_en || '',
-              promoText: b.title_ar || b.subtitle_ar || '',
-              targetProductId: b.target_product_id || null,
-              sortOrder: b.sort_order ?? idx + 1,
-              is_active: b.is_active !== false
-            }));
-        } else if (storeRes && storeRes.data && Array.isArray(storeRes.data.promo_banners)) {
-          resolvedBanners = storeRes.data.promo_banners.map((bn, idx) =>
-            typeof bn === 'string'
-              ? { id: `BN-CLOUD-${idx}`, dbId: ensureUuid(`BN-CLOUD-${idx}`), url: bn, title: `عرض ترويجي #${idx + 1}`, promoText: '' }
-              : { ...bn, id: ensureUuid(bn.id, `BN-CLOUD-${idx}`), dbId: ensureUuid(bn.dbId || bn.id, `BN-CLOUD-${idx}`), promoText: bn.promoText || bn.title || '' }
-          );
-        }
-
-        const normalizedVideos = (storeRes && storeRes.data && Array.isArray(storeRes.data.promo_videos) ? storeRes.data.promo_videos : []).map((vid, idx) =>
-          typeof vid === 'string'
-            ? { id: `VID-CLOUD-${idx}`, url: vid, title: `فيديو ترويجي #${idx + 1}`, promoText: '' }
-            : { ...vid, promoText: vid.promoText || vid.title || '' }
-        );
-
-        const prevSt = (typeof state !== 'undefined' && state && typeof state.storeSettings === 'object' && state.storeSettings)
-          ? state.storeSettings
-          : {};
-        const stRow = (storeRes && storeRes.data && typeof storeRes.data === 'object')
-          ? storeRes.data
-          : {};
-
-        state.storeSettings = {
-          ...prevSt,
-          storeName: stRow.store_name || DEFAULT_STORE_SETTINGS.storeName,
-          storeLogo: stRow.store_logo || '',
-          appIcon: stRow.app_icon || '',
-          supportPhone: stRow.support_phone ?? prevSt.supportPhone ?? '',
-          whatsappPhone: stRow.whatsapp_phone ?? prevSt.whatsappPhone ?? '',
-          aboutStoreAr: stRow.about_store_ar ?? prevSt.aboutStoreAr ?? '',
-          aboutStoreEn: stRow.about_store_en ?? prevSt.aboutStoreEn ?? '',
-          promoBanners: resolvedBanners,
-          promoVideos: normalizedVideos,
-          carouselEnabled: storeRes && storeRes.data ? (storeRes.data.carousel_enabled !== false) : true,
-          currencies: cloudCurrencies
+        return {
+          id: prodUuid,
+          categoryId: p.category_id ? ensureUuid(p.category_id) : (state.categories[0] ? state.categories[0].id : ensureUuid('cat-general', 'awsa-cat-general')),
+          sku: p.sku || oldP.sku || 'AWSA-SKU',
+          nameAr: p.name_ar || p.name || oldP.nameAr || 'منتج',
+          nameEn: p.name_en || p.name_ar || oldP.nameEn || 'Product',
+          descAr: p.desc_ar ?? oldP.descAr ?? '',
+          descEn: p.desc_en ?? p.desc_ar ?? oldP.descEn ?? '',
+          specificationsAr: specsAr,
+          specificationsEn: specsEn,
+          formulaAr: formulaAr,
+          formulaEn: formulaEn,
+          returnPolicyAr: returnPolicyAr,
+          returnPolicyEn: returnPolicyEn,
+          price: Number(p.price) || 0,
+          costPrice: costPrice,
+          stock: Number(p.stock) || 0,
+          thumb: p.thumb || oldP.thumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA',
+          images: Array.isArray(p.images) && p.images.length > 0 ? p.images : (Array.isArray(oldP.images) && oldP.images.length > 0 ? oldP.images : [p.thumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA']),
+          shades: Array.isArray(p.shades) && p.shades.length > 0 ? p.shades : (Array.isArray(oldP.shades) && oldP.shades.length > 0 ? oldP.shades : [{ nameAr: 'قياسي', nameEn: 'Standard', hex: '#D4AF37', stock: Number(p.stock) || 0 }])
         };
+      });
+    }
 
-        if (ordRes && Array.isArray(ordRes.data)) {
-          const filteredOrdRows = ordRes.data.filter(
-            (o) => !String(o.customer_name || '').includes('سارة المنصور')
-          );
-          const itemsByOrderId = new Map();
-          const rawOrderItems = Array.isArray(ordItemsRes && ordItemsRes.data) ? ordItemsRes.data : [];
-
-          rawOrderItems.forEach((oi) => {
-            const oid = ensureUuid(oi.order_id);
-            if (!oid) return;
-            const matchedProd = state.products.find((p) => ensureUuid(p.id) === ensureUuid(oi.product_id));
-            const matchedShade = matchedProd && Array.isArray(matchedProd.shades)
-              ? matchedProd.shades.find((s) => s.nameAr === oi.shade_name || s.nameEn === oi.shade_name)
-              : null;
-
-            const qty = Math.max(1, parseInt(oi.quantity, 10) || 1);
-            const unitPrice = Number(oi.unit_price) || (matchedProd ? Number(matchedProd.price) || 0 : 0);
-            const lineTotal = oi.total_price != null && Number(oi.total_price) !== 0
-              ? Number(oi.total_price)
-              : unitPrice * qty;
-
-            const mappedItem = {
-              id: ensureUuid(oi.id),
-              productId: ensureUuid(oi.product_id),
-              sku: (matchedProd && matchedProd.sku) || 'AWSA-ITEM',
-              nameAr: oi.product_name || (matchedProd && matchedProd.nameAr) || 'منتج',
-              nameEn: oi.product_name || (matchedProd && matchedProd.nameEn) || 'Product',
-              shadeAr: oi.shade_name || 'قياسي',
-              shadeEn: oi.shade_name || 'Standard',
-              shadeHex: (matchedShade && matchedShade.hex) || '#D4AF37',
-              qty,
-              price: unitPrice,
-              unitCost: Number(oi.unit_cost) || 0,
-              totalPrice: lineTotal,
-              thumb: (matchedProd && matchedProd.thumb) || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA'
-            };
-
-            if (!itemsByOrderId.has(oid)) itemsByOrderId.set(oid, []);
-            itemsByOrderId.get(oid).push(mappedItem);
-          });
-
-          state.orders = filteredOrdRows.map((o) => {
-            const orderUuid = ensureUuid(o.id);
-            const code = o.order_number || orderUuid.slice(0, 8).toUpperCase();
-            const dbItems = itemsByOrderId.get(orderUuid) || [];
-            const fallbackItems = Array.isArray(o.items) && o.items.length > 0 ? o.items : [];
-            const resolvedItems = dbItems.length > 0 ? dbItems : fallbackItems;
-
-            const itemsSum = resolvedItems.reduce((sum, it) => {
-              const q = Math.max(1, parseInt(it.qty || it.quantity, 10) || 1);
-              const pr = Number(it.price ?? it.unit_price) || 0;
-              const lt = it.totalPrice != null ? Number(it.totalPrice) : (it.total_price != null ? Number(it.total_price) : pr * q);
-              return sum + lt;
-            }, 0);
-
-            const isReturnOrder = (o.invoice_type === 'return') || (Number(o.total_amount) < 0);
-            const dbTotalAmount = o.total_amount != null ? Number(o.total_amount) : 0;
-            const dbSubtotal = o.subtotal != null ? Number(o.subtotal) : 0;
-            const resolvedTotalYer = isReturnOrder
-              ? (dbTotalAmount !== 0 ? dbTotalAmount : -Math.abs(itemsSum))
-              : (dbTotalAmount > 0 ? dbTotalAmount : (dbSubtotal > 0 ? dbSubtotal : itemsSum));
-
-            const rawStatus = String(o.status || 'pending').toLowerCase();
-            const normalizedStatus = (rawStatus === 'canceled' || rawStatus === 'cancelled') ? 'cancelled' : rawStatus;
-
-            const defaultDeducted = normalizedStatus === 'cancelled' || isReturnOrder
-              ? false
-              : (o.source === 'storefront' || ['packing', 'ready', 'shipped', 'delivered'].includes(normalizedStatus));
-
-            const rawNotes = String(o.notes || '').trim();
-            const notesCashierMatch = rawNotes.match(/الكاشير\s*:\s*([^—\n|]+)/) || rawNotes.match(/Cashier\s*:\s*([^—\n|]+)/i);
-            const resolvedCashierName = String(
-              o.cashier_name ||
-              o.cashierName ||
-              (notesCashierMatch && notesCashierMatch[1]) ||
-              ''
-            ).trim();
-
-            return {
-              id: code,
-              dbId: orderUuid,
-              source: o.source || 'storefront',
-              invoiceType: isReturnOrder ? 'return' : (o.invoice_type || 'standard'),
-              paymentMethod: o.payment_method || 'cash',
-              cashierName: resolvedCashierName,
-              cashier_name: resolvedCashierName,
-              customerName: o.customer_name || 'عميل المتجر',
-              phone: o.customer_phone || '',
-              address: o.customer_address || '',
-              shippingMethod: o.source === 'pos' ? (isReturnOrder ? 'مرتجع كاشير' : 'نقطة بيع / كاشير') : 'طلب متجر إلكتروني',
-              subtotal: dbSubtotal || itemsSum || resolvedTotalYer,
-              discountAmount: Number(o.discount_amount) || 0,
-              taxAmount: Number(o.tax_amount) || 0,
-              totalYer: resolvedTotalYer,
-              status: normalizedStatus,
-              stockDeducted: defaultDeducted,
-              createdAt: o.created_at ? String(o.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10),
-              updatedAt: o.updated_at || '',
-              notes: rawNotes,
-              items: resolvedItems
-            };
-          });
-
-          if (typeof updateCashierRevenuesSummary === 'function') {
-            updateCashierRevenuesSummary();
-          }
-          __awsaCheckOrdersForManagerAlerts(state.orders);
-        }
-
-        if (usersRes && Array.isArray(usersRes.data)) {
-          const mappedUsers = usersRes.data.map((u, idx) => normalizeStaffUserItem(u, idx));
-          if (!mappedUsers.some((u) => String(u.accessCode || '').toUpperCase() === DEFAULT_USERS[0].accessCode)) {
-            mappedUsers.unshift(DEFAULT_USERS[0]);
-          }
-          state.users = mappedUsers;
-          localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(state.users));
-        }
-
-        if (empRes && Array.isArray(empRes.data)) {
-          const filteredEmp = empRes.data.filter(
-            (e) => !['AW-101', 'AW-102'].includes(String(e.emp_code || ''))
-          );
-          state.hrEmployees = filteredEmp.map((e, idx) => ({
-            id: e.emp_code || e.id || `EMP-${idx + 1}`,
-            dbId: ensureUuid(e.id, `awsa-emp-${idx}`),
-            empCode: e.emp_code || e.id || `EMP-${idx + 1}`,
-            empNumber: e.emp_code || e.id || `EMP-${idx + 1}`,
-            name: e.full_name || e.name || '',
-            fullName: e.full_name || e.name || '',
-            phone: e.phone || '',
-            jobTitle: e.job_title || '',
-            department: e.department || 'عام',
-            salary: Number(e.default_salary ?? e.salary ?? 0) || 0,
-            defaultSalary: Number(e.default_salary ?? e.salary ?? 0) || 0,
-            workHours: e.work_hours || '8 ساعات',
-            notes: e.notes || '',
-            active: e.is_active !== false,
-            isActive: e.is_active !== false
-          }));
-        }
-
-        if (expRes && Array.isArray(expRes.data)) {
-          state.operatingExpenses = expRes.data
-            .filter((f) => !['EXP-101', 'EXP-102'].includes(String(f.title || '')))
-            .map((f, idx) => {
-              const expUuid = ensureUuid(f.id, `awsa-exp-${idx}`);
-              const normType = normalizeExpenseType(f.expense_type);
-              return {
-                id: expUuid,
-                dbId: expUuid,
-                title: f.title || '',
-                expenseType: normType,
-                category: normType,
-                amount: Number(f.amount) || 0,
-                paymentMethod: f.payment_method || 'نقداً',
-                receiptUrl: f.receipt_url || null,
-                date: f.expense_date || (f.created_at ? String(f.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10)),
-                note: f.notes || '',
-                notes: f.notes || '',
-                recordedBy: f.recorded_by || null,
-                subEntries: []
-              };
-            });
-        }
-
-        if (debtsRes && Array.isArray(debtsRes.data)) {
-          const paymentsByDebtId = new Map();
-          if (debtPayRes && Array.isArray(debtPayRes.data)) {
-            debtPayRes.data.forEach((p) => {
-              const dId = ensureUuid(p.debt_id);
-              if (!dId) return;
-              if (!paymentsByDebtId.has(dId)) paymentsByDebtId.set(dId, []);
-              paymentsByDebtId.get(dId).push({
-                id: ensureUuid(p.id),
-                desc: p.notes || 'دفعة / تسوية',
-                notes: p.notes || '',
-                amount: Number(p.amount) || 0,
-                date: p.payment_date || (p.created_at ? String(p.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10)),
-                recordedBy: p.recorded_by || null
-              });
-            });
-          }
-
-          state.debts = debtsRes.data.map((d, idx) => {
-            const debtUuid = ensureUuid(d.id, `awsa-debt-${idx}`);
-            const subEntries = paymentsByDebtId.get(debtUuid) || [];
-            const totalAmt = Number(d.total_amount) || 0;
-            const paidSum = subEntries.reduce((s, x) => s + (Number(x.amount) || 0), 0);
-            const paidAmt = paidSum > 0 ? paidSum : (Number(d.paid_amount) || 0);
-            const remAmt = d.remaining_amount != null ? Number(d.remaining_amount) : Math.max(0, totalAmt - paidAmt);
-            const resolvedType = normalizeDebtType(d.debt_type);
-
-            return {
-              id: debtUuid,
-              dbId: debtUuid,
-              type: resolvedType,
-              party: d.party_name || '',
-              partyPhone: d.party_phone || '',
-              amount: totalAmt,
-              paidAmount: paidAmt,
-              remainingAmount: remAmt,
-              status: d.status || (remAmt <= 0 ? 'settled' : (paidAmt > 0 ? 'partial' : 'open')),
-              dueDate: d.due_date || null,
-              date: d.created_at ? String(d.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10),
-              note: d.notes || '',
-              notes: d.notes || '',
-              createdBy: d.created_by || null,
-              subEntries,
-              settled: d.status === 'settled' || remAmt <= 0
-            };
-          });
-        }
-
-        if (purRes && Array.isArray(purRes.data) && typeof mapPurchaseRowFromDb === 'function') {
-          state.purchases = purRes.data.map(mapPurchaseRowFromDb).filter(Boolean);
-        }
-
-        if (typeof saveLocalDataSnapshot === 'function') {
-          saveLocalDataSnapshot();
-        }
-
-        updateBrandHeaderVisuals();
-        if (state.currentUser && (forceRender || !isUserCurrentlyTyping())) {
-          renderActiveScreen();
-        }
-        if (!document.getElementById('customer-storefront-overlay').classList.contains('hidden') && (forceRender || !isUserCurrentlyTyping())) {
-          renderCustomerStorefront();
-        }
-        if (!document.getElementById('fulfillment-fullscreen-modal').classList.contains('hidden') && state.activeOrderModalId) {
-          openFullscreenOrderDetails(state.activeOrderModalId);
-        }
-      } catch (e) {
-        console.warn('Supabase hydrate fallback to local:', e.message);
+    if (tplRes && !tplRes.error && tplRes.data) {
+      const prevTpl = state.invoiceTemplate || {};
+      const syncedTaxNumber = String(tplRes.data.tax_number ?? prevTpl.taxNumber ?? prevTpl.tax_number ?? '').trim();
+      const syncedOptionalNote = String(tplRes.data.optional_note ?? prevTpl.optionalNote ?? prevTpl.optional_note ?? '').trim();
+      state.invoiceTemplate = {
+        logo: tplRes.data.logo || '',
+        companyName: tplRes.data.company_name || DEFAULT_INVOICE_TEMPLATE.companyName,
+        address: tplRes.data.address || '',
+        phone: tplRes.data.phone || '',
+        returnPolicy: tplRes.data.return_policy || DEFAULT_INVOICE_TEMPLATE.returnPolicy,
+        taxNumber: syncedTaxNumber,
+        optionalNote: syncedOptionalNote
+      };
+      if (typeof persistAppState === 'function') {
+        persistAppState({ syncCloud: false });
       }
     }
 
+    const cloudCurrencies = (storeRes && !storeRes.error && storeRes.data && Array.isArray(storeRes.data.currencies) && storeRes.data.currencies.length > 0)
+      ? storeRes.data.currencies
+      : (state.storeSettings && Array.isArray(state.storeSettings.currencies) && state.storeSettings.currencies.length > 0
+        ? state.storeSettings.currencies
+        : [...DEFAULT_CURRENCIES]);
+
+    let resolvedBanners = Array.isArray(state.storeSettings?.promoBanners) ? state.storeSettings.promoBanners : [];
+    if (bannersRes && !bannersRes.error && Array.isArray(bannersRes.data)) {
+      resolvedBanners = bannersRes.data
+        .filter((b) => b.is_active !== false)
+        .map((b, idx) => ({
+          id: ensureUuid(b.id, `awsa-banner-${idx}`),
+          dbId: ensureUuid(b.id, `awsa-banner-${idx}`),
+          url: b.image_url || '',
+          title: b.subtitle_ar || b.title_ar || `عرض ترويجي #${idx + 1}`,
+          title_ar: b.title_ar || '',
+          title_en: b.title_en || '',
+          subtitle_ar: b.subtitle_ar || '',
+          subtitle_en: b.subtitle_en || '',
+          promoText: b.title_ar || b.subtitle_ar || '',
+          targetProductId: b.target_product_id || null,
+          sortOrder: b.sort_order ?? idx + 1,
+          is_active: b.is_active !== false
+        }));
+    } else if (storeRes && !storeRes.error && storeRes.data && Array.isArray(storeRes.data.promo_banners)) {
+      resolvedBanners = storeRes.data.promo_banners.map((bn, idx) =>
+        typeof bn === 'string'
+          ? { id: `BN-CLOUD-${idx}`, dbId: ensureUuid(`BN-CLOUD-${idx}`), url: bn, title: `عرض ترويجي #${idx + 1}`, promoText: '' }
+          : { ...bn, id: ensureUuid(bn.id, `BN-CLOUD-${idx}`), dbId: ensureUuid(bn.dbId || bn.id, `BN-CLOUD-${idx}`), promoText: bn.promoText || bn.title || '' }
+      );
+    }
+
+    const normalizedVideos = (storeRes && !storeRes.error && storeRes.data && Array.isArray(storeRes.data.promo_videos) ? storeRes.data.promo_videos : (state.storeSettings?.promoVideos || [])).map((vid, idx) =>
+      typeof vid === 'string'
+        ? { id: `VID-CLOUD-${idx}`, url: vid, title: `فيديو ترويجي #${idx + 1}`, promoText: '' }
+        : { ...vid, promoText: vid.promoText || vid.title || '' }
+    );
+
+    const prevSt = (typeof state !== 'undefined' && state && typeof state.storeSettings === 'object' && state.storeSettings)
+      ? state.storeSettings
+      : {};
+    const stRow = (storeRes && !storeRes.error && storeRes.data && typeof storeRes.data === 'object')
+      ? storeRes.data
+      : {};
+
+    state.storeSettings = {
+      ...prevSt,
+      storeName: stRow.store_name || prevSt.storeName || DEFAULT_STORE_SETTINGS.storeName,
+      storeLogo: stRow.store_logo ?? prevSt.storeLogo ?? '',
+      appIcon: stRow.app_icon ?? prevSt.appIcon ?? '',
+      supportPhone: stRow.support_phone ?? prevSt.supportPhone ?? '',
+      whatsappPhone: stRow.whatsapp_phone ?? prevSt.whatsappPhone ?? '',
+      aboutStoreAr: stRow.about_store_ar ?? prevSt.aboutStoreAr ?? '',
+      aboutStoreEn: stRow.about_store_en ?? prevSt.aboutStoreEn ?? '',
+      promoBanners: resolvedBanners,
+      promoVideos: normalizedVideos,
+      carouselEnabled: storeRes && !storeRes.error && storeRes.data ? (storeRes.data.carousel_enabled !== false) : (prevSt.carouselEnabled !== false),
+      currencies: cloudCurrencies
+    };
+
+    if (ordRes && !ordRes.error && Array.isArray(ordRes.data)) {
+      const filteredOrdRows = ordRes.data.filter(
+        (o) => !String(o.customer_name || '').includes('سارة المنصور')
+      );
+      const itemsByOrderId = new Map();
+      const rawOrderItems = (ordItemsRes && !ordItemsRes.error && Array.isArray(ordItemsRes.data)) ? ordItemsRes.data : [];
+
+      rawOrderItems.forEach((oi) => {
+        const oid = ensureUuid(oi.order_id);
+        if (!oid) return;
+        const matchedProd = (state.products || []).find((p) => ensureUuid(p.id) === ensureUuid(oi.product_id));
+        const matchedShade = matchedProd && Array.isArray(matchedProd.shades)
+          ? matchedProd.shades.find((s) => s.nameAr === oi.shade_name || s.nameEn === oi.shade_name)
+          : null;
+
+        const qty = Math.max(1, parseInt(oi.quantity, 10) || 1);
+        const unitPrice = Number(oi.unit_price) || (matchedProd ? Number(matchedProd.price) || 0 : 0);
+        const lineTotal = oi.total_price != null && Number(oi.total_price) !== 0
+          ? Number(oi.total_price)
+          : unitPrice * qty;
+
+        const mappedItem = {
+          id: ensureUuid(oi.id),
+          productId: ensureUuid(oi.product_id),
+          sku: (matchedProd && matchedProd.sku) || 'AWSA-ITEM',
+          nameAr: oi.product_name || (matchedProd && matchedProd.nameAr) || 'منتج',
+          nameEn: oi.product_name || (matchedProd && matchedProd.nameEn) || 'Product',
+          shadeAr: oi.shade_name || 'قياسي',
+          shadeEn: oi.shade_name || 'Standard',
+          shadeHex: (matchedShade && matchedShade.hex) || '#D4AF37',
+          qty,
+          price: unitPrice,
+          unitCost: Number(oi.unit_cost) || 0,
+          totalPrice: lineTotal,
+          thumb: (matchedProd && matchedProd.thumb) || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA'
+        };
+
+        if (!itemsByOrderId.has(oid)) itemsByOrderId.set(oid, []);
+        itemsByOrderId.get(oid).push(mappedItem);
+      });
+
+      state.orders = filteredOrdRows.map((o) => {
+        const orderUuid = ensureUuid(o.id);
+        const code = o.order_number || orderUuid.slice(0, 8).toUpperCase();
+        const dbItems = itemsByOrderId.get(orderUuid) || [];
+        const fallbackItems = Array.isArray(o.items) && o.items.length > 0 ? o.items : [];
+        const resolvedItems = dbItems.length > 0 ? dbItems : fallbackItems;
+
+        const itemsSum = resolvedItems.reduce((sum, it) => {
+          const q = Math.max(1, parseInt(it.qty || it.quantity, 10) || 1);
+          const pr = Number(it.price ?? it.unit_price) || 0;
+          const lt = it.totalPrice != null ? Number(it.totalPrice) : (it.total_price != null ? Number(it.total_price) : pr * q);
+          return sum + lt;
+        }, 0);
+
+        const isReturnOrder = (o.invoice_type === 'return') || (Number(o.total_amount) < 0);
+        const dbTotalAmount = o.total_amount != null ? Number(o.total_amount) : 0;
+        const dbSubtotal = o.subtotal != null ? Number(o.subtotal) : 0;
+        const resolvedTotalYer = isReturnOrder
+          ? (dbTotalAmount !== 0 ? dbTotalAmount : -Math.abs(itemsSum))
+          : (dbTotalAmount > 0 ? dbTotalAmount : (dbSubtotal > 0 ? dbSubtotal : itemsSum));
+
+        const rawStatus = String(o.status || 'pending').toLowerCase();
+        const normalizedStatus = (rawStatus === 'canceled' || rawStatus === 'cancelled') ? 'cancelled' : rawStatus;
+
+        const defaultDeducted = normalizedStatus === 'cancelled' || isReturnOrder
+          ? false
+          : (o.source === 'storefront' || ['packing', 'ready', 'shipped', 'delivered'].includes(normalizedStatus));
+
+        const rawNotes = String(o.notes || '').trim();
+        const notesCashierMatch = rawNotes.match(/الكاشير\s*:\s*([^—\n|]+)/) || rawNotes.match(/Cashier\s*:\s*([^—\n|]+)/i);
+        const resolvedCashierName = String(
+          o.cashier_name ||
+          o.cashierName ||
+          (notesCashierMatch && notesCashierMatch[1]) ||
+          ''
+        ).trim();
+
+        return {
+          id: code,
+          dbId: orderUuid,
+          source: o.source || 'storefront',
+          invoiceType: isReturnOrder ? 'return' : (o.invoice_type || 'standard'),
+          paymentMethod: o.payment_method || 'cash',
+          cashierName: resolvedCashierName,
+          cashier_name: resolvedCashierName,
+          customerName: o.customer_name || 'عميل المتجر',
+          phone: o.customer_phone || '',
+          address: o.customer_address || '',
+          shippingMethod: o.source === 'pos' ? (isReturnOrder ? 'مرتجع كاشير' : 'نقطة بيع / كاشير') : 'طلب متجر إلكتروني',
+          subtotal: dbSubtotal || itemsSum || resolvedTotalYer,
+          discountAmount: Number(o.discount_amount) || 0,
+          taxAmount: Number(o.tax_amount) || 0,
+          totalYer: resolvedTotalYer,
+          status: normalizedStatus,
+          stockDeducted: defaultDeducted,
+          createdAt: o.created_at ? String(o.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10),
+          updatedAt: o.updated_at || '',
+          notes: rawNotes,
+          items: resolvedItems
+        };
+      });
+
+      if (typeof updateCashierRevenuesSummary === 'function') {
+        updateCashierRevenuesSummary();
+      }
+      if (typeof __awsaCheckOrdersForManagerAlerts === 'function') {
+        __awsaCheckOrdersForManagerAlerts(state.orders);
+      }
+    }
+
+    if (usersRes && !usersRes.error && Array.isArray(usersRes.data)) {
+      const mappedUsers = usersRes.data.map((u, idx) => normalizeStaffUserItem(u, idx));
+      if (!mappedUsers.some((u) => String(u.accessCode || '').toUpperCase() === DEFAULT_USERS[0].accessCode)) {
+        mappedUsers.unshift(DEFAULT_USERS[0]);
+      }
+      state.users = mappedUsers;
+      localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(state.users));
+    }
+
+    if (empRes && !empRes.error && Array.isArray(empRes.data)) {
+      const filteredEmp = empRes.data.filter(
+        (e) => !['AW-101', 'AW-102'].includes(String(e.emp_code || ''))
+      );
+      state.hrEmployees = filteredEmp.map((e, idx) => ({
+        id: e.emp_code || e.id || `EMP-${idx + 1}`,
+        dbId: ensureUuid(e.id, `awsa-emp-${idx}`),
+        empCode: e.emp_code || e.id || `EMP-${idx + 1}`,
+        empNumber: e.emp_code || e.id || `EMP-${idx + 1}`,
+        name: e.full_name || e.name || '',
+        fullName: e.full_name || e.name || '',
+        phone: e.phone || '',
+        jobTitle: e.job_title || '',
+        department: e.department || 'عام',
+        salary: Number(e.default_salary ?? e.salary ?? 0) || 0,
+        defaultSalary: Number(e.default_salary ?? e.salary ?? 0) || 0,
+        workHours: e.work_hours || '8 ساعات',
+        notes: e.notes || '',
+        active: e.is_active !== false,
+        isActive: e.is_active !== false
+      }));
+    }
+
+    if (expRes && !expRes.error && Array.isArray(expRes.data)) {
+      state.operatingExpenses = expRes.data
+        .filter((f) => !['EXP-101', 'EXP-102'].includes(String(f.title || '')))
+        .map((f, idx) => {
+          const expUuid = ensureUuid(f.id, `awsa-exp-${idx}`);
+          const normType = normalizeExpenseType(f.expense_type);
+          return {
+            id: expUuid,
+            dbId: expUuid,
+            title: f.title || '',
+            expenseType: normType,
+            category: normType,
+            amount: Number(f.amount) || 0,
+            paymentMethod: f.payment_method || 'نقداً',
+            receiptUrl: f.receipt_url || null,
+            date: f.expense_date || (f.created_at ? String(f.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10)),
+            note: f.notes || '',
+            notes: f.notes || '',
+            recordedBy: f.recorded_by || null,
+            subEntries: []
+          };
+        });
+    }
+
+    if (debtsRes && !debtsRes.error && Array.isArray(debtsRes.data)) {
+      const paymentsByDebtId = new Map();
+      if (debtPayRes && !debtPayRes.error && Array.isArray(debtPayRes.data)) {
+        debtPayRes.data.forEach((p) => {
+          const dId = ensureUuid(p.debt_id);
+          if (!dId) return;
+          if (!paymentsByDebtId.has(dId)) paymentsByDebtId.set(dId, []);
+          paymentsByDebtId.get(dId).push({
+            id: ensureUuid(p.id),
+            desc: p.notes || 'دفعة / تسوية',
+            notes: p.notes || '',
+            amount: Number(p.amount) || 0,
+            date: p.payment_date || (p.created_at ? String(p.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10)),
+            recordedBy: p.recorded_by || null
+          });
+        });
+      }
+
+      state.debts = debtsRes.data.map((d, idx) => {
+        const debtUuid = ensureUuid(d.id, `awsa-debt-${idx}`);
+        const subEntries = paymentsByDebtId.get(debtUuid) || [];
+        const totalAmt = Number(d.total_amount) || 0;
+        const paidSum = subEntries.reduce((s, x) => s + (Number(x.amount) || 0), 0);
+        const paidAmt = paidSum > 0 ? paidSum : (Number(d.paid_amount) || 0);
+        const remAmt = d.remaining_amount != null ? Number(d.remaining_amount) : Math.max(0, totalAmt - paidAmt);
+        const resolvedType = normalizeDebtType(d.debt_type);
+
+        return {
+          id: debtUuid,
+          dbId: debtUuid,
+          type: resolvedType,
+          party: d.party_name || '',
+          partyPhone: d.party_phone || '',
+          amount: totalAmt,
+          paidAmount: paidAmt,
+          remainingAmount: remAmt,
+          status: d.status || (remAmt <= 0 ? 'settled' : (paidAmt > 0 ? 'partial' : 'open')),
+          dueDate: d.due_date || null,
+          date: d.created_at ? String(d.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10),
+          note: d.notes || '',
+          notes: d.notes || '',
+          createdBy: d.created_by || null,
+          subEntries,
+          settled: d.status === 'settled' || remAmt <= 0
+        };
+      });
+    }
+
+    if (purRes && !purRes.error && Array.isArray(purRes.data) && typeof mapPurchaseRowFromDb === 'function') {
+      state.purchases = purRes.data.map(mapPurchaseRowFromDb).filter(Boolean);
+    }
+
+    if (typeof saveLocalDataSnapshot === 'function') {
+      saveLocalDataSnapshot();
+    }
+
+    if (typeof updateBrandHeaderVisuals === 'function') {
+      updateBrandHeaderVisuals();
+    }
+    if (state.currentUser && (forceRender || !isUserCurrentlyTyping())) {
+      renderActiveScreen();
+    }
+    const storefrontOverlay = document.getElementById('customer-storefront-overlay');
+    if (storefrontOverlay && !storefrontOverlay.classList.contains('hidden') && (forceRender || !isUserCurrentlyTyping())) {
+      renderCustomerStorefront();
+    }
+    const fulfillmentModal = document.getElementById('fulfillment-fullscreen-modal');
+    if (fulfillmentModal && !fulfillmentModal.classList.contains('hidden') && state.activeOrderModalId) {
+      openFullscreenOrderDetails(state.activeOrderModalId);
+    }
+  } catch (e) {
+    console.warn('Supabase hydrate fallback to local:', e.message);
+  }
+}
     function initAutoRefreshListeners() {
       if (window.__awsaAutoRefreshBound) return;
       window.__awsaAutoRefreshBound = true;
@@ -5460,7 +5468,7 @@ function hasActiveReviewReplyInputFocus() {
         </div>
       `;
     }
-        // =========================================================
+// =========================================================
     // 5. الشاشة الرئيسية (المدير العام)
     // =========================================================
     function renderHomeScreen(isAr) {
@@ -5469,6 +5477,11 @@ function hasActiveReviewReplyInputFocus() {
       const allowedModules = MODULES_LIST.filter((m) => allowedIds.includes(m.id));
       const totalStock = state.products.reduce((s, p) => s + calcProductTotalStock(p.shades), 0);
       const pendingCount = state.orders.filter(o => ['pending', 'new'].includes(o.status)).length;
+      const rawDisplayName = (u && (u.nickname || u.name)) || '';
+      const isGeneralManagerAccount = !!(u && u.role === ROLES.GENERAL_MANAGER);
+      const displayName = isGeneralManagerAccount
+        ? (isAr ? 'عمرو الرعوي' : 'Amr Al-Raawi')
+        : rawDisplayName;
 
       return `
         <section class="rounded-3xl bg-gradient-to-l from-[#1C1914] via-[#141417] to-[#0B0B0D] border border-[#D4AF37]/40 text-[#F7F5F0] p-6 sm:p-8 shadow-xl">
@@ -5478,7 +5491,7 @@ function hasActiveReviewReplyInputFocus() {
                 ${getUserRoleBadgeText(u, isAr)}
               </span>
               <h2 class="text-2xl sm:text-3xl font-black mb-1">
-                ${isAr ? `مرحباً، ${u.nickname || u.name}` : `Welcome, ${u.nickname || u.name}`}
+                ${isAr ? `مرحباً، ${displayName}` : `Welcome, ${displayName}`}
               </h2>
               <p class="text-xs sm:text-sm text-[#9E9A90] font-semibold">
                 ${isAr ? 'نظام إدارة مجموعة أوصا التجارية — العملة الأساسية: الريال اليمني (ر.ي)' : 'AWSA Luxe Enterprise • Base Currency: YER'}
@@ -7405,7 +7418,7 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
       `;
     }
 
-    async function submitNewCategory(event) {
+async function submitNewCategory(event) {
       event.preventDefault();
       const isAr = state.lang === 'ar';
       const nameAr = (document.getElementById('new-cat-ar').value || '').trim();
@@ -7413,17 +7426,18 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
       if (!nameAr) return;
 
       const catUuid = ensureUuid(generateUuidV4());
+      const thumbUrl = state.catDraftThumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA';
       const newCat = {
         id: catUuid,
         nameAr,
         nameEn,
-        thumb: state.catDraftThumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA'
+        thumb: thumbUrl
       };
 
       if (!Array.isArray(state.categories)) state.categories = [];
       state.categories.push(newCat);
       state.invSelectedCategory = newCat.id;
-      persistAppState();
+      persistAppState({ syncCloud: false });
 
       const client =
         (typeof getAwsaErpSupabaseClient === 'function' && getAwsaErpSupabaseClient()) ||
@@ -7434,28 +7448,46 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
 
       if (client && typeof client.from === 'function') {
         try {
-          await client
+          const baseRow = {
+            id: catUuid,
+            name_ar: nameAr,
+            name_en: nameEn,
+            thumb: thumbUrl
+          };
+          let { error } = await client
             .from('categories')
-            .upsert(
-              [
-                {
-                  id: catUuid,
-                  name_ar: nameAr,
-                  name_en: nameEn,
-                  thumb: newCat.thumb,
-                  image_url: newCat.thumb
-                }
-              ],
-              { onConflict: 'id' }
+            .upsert([baseRow], { onConflict: 'id' });
+
+          if (error) {
+            const retryRes = await client
+              .from('categories')
+              .upsert([{ ...baseRow, image_url: thumbUrl }], { onConflict: 'id' });
+            error = retryRes.error;
+          }
+
+          if (error) {
+            console.warn('Category cloud sync warning:', error);
+            showToast(
+              isAr ? `تمت إضافة القسم محلياً، تنبيه الحفظ السحابي: ${error.message}` : `Added locally, cloud warning: ${error.message}`,
+              '⚠️'
             );
+          } else {
+            showToast(isAr ? `تمت إضافة القسم: ${nameAr}` : `Added category: ${nameAr}`, '✅');
+          }
         } catch (e) {
           console.warn('Category cloud sync warning:', e);
+          showToast(
+            isAr ? `تمت إضافة القسم محلياً، تعذر حفظه في السحابة حالياً` : `Added locally, cloud save failed`,
+            '⚠️'
+          );
         }
+      } else {
+        showToast(isAr ? `تمت إضافة القسم: ${nameAr}` : `Added category: ${nameAr}`, '✅');
       }
 
+      state.catDraftThumb = '';
       closeAddCategoryModal();
       renderActiveScreen();
-      showToast(isAr ? `تمت إضافة القسم: ${nameAr}` : `Added category: ${nameAr}`, '✅');
     }
 
     async function deleteCategory(catId) {
@@ -7496,7 +7528,7 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
       if (state.invSelectedCategory === catId) state.invSelectedCategory = fallbackCat ? fallbackCat.id : null;
       if (state.posSelectedCategory === catId) state.posSelectedCategory = null;
 
-      persistAppState();
+      persistAppState({ syncCloud: false });
 
       const client =
         (typeof getAwsaErpSupabaseClient === 'function' && getAwsaErpSupabaseClient()) ||
@@ -7508,12 +7540,14 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
       if (client && typeof client.from === 'function') {
         try {
           if (fallbackCat) {
-            await client
+            const { error: moveErr } = await client
               .from('products')
               .update({ category_id: ensureUuid(fallbackCat.id) })
               .eq('category_id', ensureUuid(catId));
+            if (moveErr) console.warn('Category products move warning:', moveErr);
           }
-          await client.from('categories').delete().eq('id', ensureUuid(catId));
+          const { error: delErr } = await client.from('categories').delete().eq('id', ensureUuid(catId));
+          if (delErr) console.warn('Category delete cloud warning:', delErr);
         } catch (e) {
           console.warn('Category delete cloud warning:', e);
         }
@@ -7522,7 +7556,7 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
       renderActiveScreen();
       showToast(isAr ? `تم حذف القسم: ${cat.nameAr}` : `Deleted category`, '🗑️');
     }
-
+    
     function openAddProductModal(preselectedCatId = null) {
       state.invModalMode = 'add';
       state.invEditingProductId = null;
@@ -11171,9 +11205,55 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
       showToast(isAr ? `تم حذف حساب: ${target.nickname || target.name}` : 'Account deleted', '🗑️');
     }
 
-    function renderPermissionsModule(isAr) {
+function renderPermissionsModule(isAr) {
       const autoCode = 'AW-' + Math.floor(1000 + Math.random() * 8999);
       const employees = Array.isArray(state.hrEmployees) ? state.hrEmployees : [];
+      const placeholderText = isAr ? '-- اختر موظفاً --' : '-- Select Employee --';
+
+      if (!window.__awsaEmpDropdownBound) {
+        window.__awsaEmpDropdownBound = true;
+        document.addEventListener('click', (e) => {
+          const menu = document.getElementById('perm-employee-dropdown');
+          const btn = document.getElementById('perm-employee-dropdown-btn');
+          if (!menu) return;
+          if ((btn && btn.contains(e.target)) || menu.contains(e.target)) return;
+          menu.classList.add('hidden');
+        });
+      }
+
+      window.__togglePermEmployeeDropdown = function(e) {
+        if (e) e.stopPropagation();
+        const menu = document.getElementById('perm-employee-dropdown');
+        if (!menu) return;
+        menu.classList.toggle('hidden');
+      };
+
+      window.__pickPermEmployeeOption = function(empId, labelText, e) {
+        if (e) e.stopPropagation();
+        const selectEl = document.getElementById('perm-employee-select');
+        const labelEl = document.getElementById('perm-employee-dropdown-label');
+        const menu = document.getElementById('perm-employee-dropdown');
+
+        if (selectEl) {
+          selectEl.value = empId || '';
+        }
+        if (labelEl) {
+          labelEl.textContent = labelText;
+          if (empId) {
+            labelEl.classList.remove('text-muted');
+            labelEl.classList.add('text-[#F0D27A]');
+          } else {
+            labelEl.classList.remove('text-[#F0D27A]');
+            labelEl.classList.add('text-muted');
+          }
+        }
+        if (menu) {
+          menu.classList.add('hidden');
+        }
+        if (typeof onSelectPermissionEmployee === 'function') {
+          onSelectPermissionEmployee(empId || '');
+        }
+      };
 
       return `
         <div class="space-y-5">
@@ -11185,14 +11265,56 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
 
             <form onsubmit="submitNewStaffUser(event)" class="space-y-4">
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                <div>
+                <div class="relative">
                   <label class="block text-xs font-extrabold mb-1">${isAr ? '1. اختيار موظف من المسجلين *' : '1. Select Registered Employee *'}</label>
-                  <select id="perm-employee-select" required onchange="onSelectPermissionEmployee(this.value)" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none">
-                    <option value="">${isAr ? '-- اختر موظفاً --' : '-- Select Employee --'}</option>
+                  <select id="perm-employee-select" required onchange="onSelectPermissionEmployee(this.value)" class="sr-only">
+                    <option value="">${escapeHtmlAttr(placeholderText)}</option>
                     ${employees.map((emp) => `
                       <option value="${escapeHtmlAttr(emp.id)}">${escapeHtmlAttr(emp.name || emp.fullName || '')} (${escapeHtmlAttr(emp.empCode || emp.id)})</option>
                     `).join('')}
                   </select>
+
+                  <button
+                    type="button"
+                    id="perm-employee-dropdown-btn"
+                    onclick="window.__togglePermEmployeeDropdown(event)"
+                    class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle border border-[#D4AF37]/30 hover:border-[#D4AF37] transition flex items-center justify-between gap-2 font-bold text-xs sm:text-sm text-start focus:outline-none"
+                  >
+                    <span id="perm-employee-dropdown-label" class="truncate text-muted">${escapeHtmlAttr(placeholderText)}</span>
+                    <span class="text-[#D4AF37] text-xs shrink-0">▾</span>
+                  </button>
+
+                  <div
+                    id="perm-employee-dropdown"
+                    class="hidden absolute z-40 mt-1.5 w-full rounded-2xl bg-[#141418] border border-[#D4AF37]/45 shadow-2xl max-h-60 overflow-y-auto p-1.5 space-y-1"
+                  >
+                    <button
+                      type="button"
+                      onclick="window.__pickPermEmployeeOption('', '${escapeHtmlAttr(placeholderText)}', event)"
+                      class="w-full px-3 py-2 rounded-xl text-start text-xs font-bold text-muted hover:bg-white/5 transition"
+                    >
+                      ${escapeHtmlAttr(placeholderText)}
+                    </button>
+                    ${employees.length === 0 ? `
+                      <div class="px-3 py-2.5 text-xs font-bold text-muted text-center">
+                        ${isAr ? 'لا يوجد موظفون مسجلون حالياً' : 'No registered employees'}
+                      </div>
+                    ` : employees.map((emp) => {
+                      const empName = emp.name || emp.fullName || '';
+                      const empCode = emp.empCode || emp.id || '';
+                      const labelText = `${empName} (${empCode})`;
+                      return `
+                        <button
+                          type="button"
+                          onclick="window.__pickPermEmployeeOption('${escapeHtmlAttr(emp.id)}', '${escapeHtmlAttr(labelText)}', event)"
+                          class="w-full px-3 py-2.5 rounded-xl text-start text-xs sm:text-sm font-bold hover:bg-[#D4AF37]/15 hover:text-[#F0D27A] transition flex items-center justify-between gap-2"
+                        >
+                          <span class="truncate">${escapeHtmlAttr(empName)}</span>
+                          <span class="text-[11px] font-mono px-2 py-0.5 rounded-lg bg-[#D4AF37]/10 text-[#D4AF37] shrink-0">${escapeHtmlAttr(empCode)}</span>
+                        </button>
+                      `;
+                    }).join('')}
+                  </div>
                 </div>
 
                 <div>
@@ -11271,7 +11393,6 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
         </div>
       `;
     }
-
     // =========================================================
     // 12. الملف الشخصي
     // =========================================================
