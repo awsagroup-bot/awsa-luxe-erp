@@ -1,0 +1,27 @@
+{
+  "name": "AWSA LUXE ERP",
+  "short_name": "AWSA ERP",
+  "description": "لوحة تحكم وإدارة نقاط البيع والموارد البشرية لمجموعة أوصا التجارية",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "dir": "rtl",
+  "lang": "ar",
+  "background_color": "#08080D",
+  "theme_color": "#D4AF37",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

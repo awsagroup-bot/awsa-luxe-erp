@@ -4,6 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AWSA LUXE ERP | مجموعة أوصا التجارية</title>
+  <link rel="manifest" href="./manifest.json" />
+  <meta name="theme-color" content="#D4AF37" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="AWSA ERP" />
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Supabase JS SDK -->
@@ -14,7 +20,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@500;600;700;800;900&family=Inter:wght@500;600;700;800&display=swap" rel="stylesheet" />
   <style>
-    :root {
+      :root {
       --bg-page: #0B0B0D;
       --bg-surface: #141417;
       --bg-subtle: #1D1D22;
@@ -14114,7 +14120,7 @@ function printLogisticsWaybill(orderId) {
         '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:#94a3b8;">عمولات غير مسواة</div><div style="font-size:22px;font-weight:900;color:#D4AF37;margin-top:4px;">' + unsettledSum.toLocaleString() + ' <span style="font-size:12px;">ر.ي</span></div></div>' +
       '</div>';
 
-      const tabsHtml = '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+const tabsHtml = '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
         '<button type="button" data-log-tab="shipments" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + shipBtnClass + '" style="' + btnStyle + '">📦 الطلبات والبوالص (' + orders.length + ')</button>' +
         '<button type="button" data-log-tab="couriers" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + courBtnClass + '" style="' + btnStyle + '">🛵 المناديب والعمولات (' + couriers.length + ')</button>' +
         '<button type="button" data-log-tab="settings" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + setBtnClass + '" style="' + btnStyle + '">⚙️ إعدادات الشحن والتوصيل</button>' +
@@ -14127,6 +14133,13 @@ function printLogisticsWaybill(orderId) {
         tabContentHtml +
       '</div>';
     }
+    </script>
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('./sw.js').catch(() => {});
+        });
+      }
     </script>
 </body>
 </html>
