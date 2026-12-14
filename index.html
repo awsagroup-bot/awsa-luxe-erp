@@ -1518,38 +1518,92 @@ async function syncStoreAndInvoiceToCloud() {
         const rawProdId = it.product_id || it.productId || (prodRef && prodRef.id) || null;
         const productUuid = rawProdId ? ensureUuid(rawProdId, `awsa-prod-item-${it.sku || it.nameAr || ''}`) : null;
 
-        // 1) تحديث المخزون في قاعدة البيانات (جدول products أو product_variants)
+// 1) تحديث المخزون في قاعدة البيانات (جدول products أو product_variants)
         if (productUuid) {
           const { data: prodRow } = await sb
             .from('products')
-            .select('id, stock, quantity')
+            .select('id, stock, shades')
             .eq('id', productUuid)
             .maybeSingle();
 
           if (prodRow) {
-            const hasStockCol = prodRow.stock !== undefined && prodRow.stock !== null;
-            const colName = hasStockCol ? 'stock' : 'quantity';
-            const currentQty = Number(prodRow[colName] ?? 0) || 0;
+            const currentQty = Number(prodRow.stock ?? 0) || 0;
             const nextQty = Math.max(0, currentQty + sign * qty);
+
+            let dbShades = [];
+            if (Array.isArray(prodRow.shades)) {
+              dbShades = prodRow.shades;
+            } else if (typeof prodRow.shades === 'string' && prodRow.shades.trim().startsWith('[')) {
+              try { dbShades = JSON.parse(prodRow.shades); } catch (_) {}
+            }
+
+            const targetShadeName = String(it.shadeAr || it.shade_name || it.shadeEn || '').trim();
+            let updatedDbShades = dbShades;
+
+            if (Array.isArray(dbShades) && dbShades.length > 0) {
+              if (nextQty === 0) {
+                updatedDbShades = dbShades.map((s) => ({ ...s, stock: 0 }));
+              } else {
+                let matchedIdx = dbShades.findIndex(
+                  (s) =>
+                    targetShadeName &&
+                    (String(s?.nameAr || '').trim() === targetShadeName ||
+                      String(s?.nameEn || '').trim() === targetShadeName)
+                );
+                if (matchedIdx < 0) matchedIdx = 0;
+
+                updatedDbShades = dbShades.map((s, sIdx) => {
+                  const curSh = Number(s?.stock ?? 0) || 0;
+                  const newSh = sIdx === matchedIdx ? Math.max(0, curSh + sign * qty) : curSh;
+                  return { ...s, stock: newSh };
+                });
+              }
+            }
+
+            const updatePayload = { stock: nextQty };
+            if (Array.isArray(updatedDbShades) && updatedDbShades.length > 0) {
+              updatePayload.shades = updatedDbShades;
+            }
 
             await sb
               .from('products')
-              .update({ [colName]: nextQty })
+              .update(updatePayload)
               .eq('id', prodRow.id);
           }
         }
 
         // 2) مزامنة الكائن المحلي للمنتج إن وجد لضمان تطابق الواجهة والمخزون الموحد
         if (prodRef) {
-          const localQty = Number(prodRef.stock ?? prodRef.quantity ?? 0) || 0;
+          const localQty = Number(prodRef.stock ?? 0) || 0;
           const nextLocalQty = Math.max(0, localQty + sign * qty);
-          if (prodRef.stock !== undefined) prodRef.stock = nextLocalQty;
+          prodRef.stock = nextLocalQty;
           if (prodRef.quantity !== undefined) prodRef.quantity = nextLocalQty;
+
+          if (Array.isArray(prodRef.shades) && prodRef.shades.length > 0) {
+            if (nextLocalQty === 0) {
+              prodRef.shades = prodRef.shades.map((s) => ({ ...s, stock: 0 }));
+            } else {
+              const targetShadeName = String(it.shadeAr || it.shade_name || it.shadeEn || '').trim();
+              let matchedIdx = prodRef.shades.findIndex(
+                (s) =>
+                  targetShadeName &&
+                  (String(s?.nameAr || '').trim() === targetShadeName ||
+                    String(s?.nameEn || '').trim() === targetShadeName)
+              );
+              if (matchedIdx < 0) matchedIdx = 0;
+
+              prodRef.shades = prodRef.shades.map((s, sIdx) => {
+                const curSh = Number(s?.stock ?? 0) || 0;
+                const newSh = sIdx === matchedIdx ? Math.max(0, curSh + sign * qty) : curSh;
+                return { ...s, stock: newSh };
+              });
+            }
+          }
         }
       }
       return true;
     }
-
+    
     async function deductStockOnceForOrder(orderObj) {
       if (!orderObj || orderObj.__stockDeducted) return;
       const statusNorm = typeof normalizeOrderStatus === 'function' ? normalizeOrderStatus(orderObj.status) : orderObj.status;
@@ -1921,6 +1975,65 @@ async function hydrateFromSupabase(options = {}) {
         const returnPolicyAr = String(p.return_policy_ar ?? p.returnPolicyAr ?? oldP.returnPolicyAr ?? '').trim();
         const returnPolicyEn = String(p.return_policy_en ?? p.returnPolicyEn ?? oldP.returnPolicyEn ?? returnPolicyAr).trim();
 
+        const hasExplicitDbStock = p.stock !== undefined && p.stock !== null && p.stock !== '';
+        const rawDbStock = hasExplicitDbStock ? Number(p.stock) : 0;
+        const cleanDbStock = Number.isFinite(rawDbStock) ? Math.max(0, rawDbStock) : 0;
+
+        let parsedShades = [];
+        if (Array.isArray(p.shades)) {
+          parsedShades = p.shades;
+        } else if (typeof p.shades === 'string' && p.shades.trim().startsWith('[')) {
+          try { parsedShades = JSON.parse(p.shades); } catch (_) {}
+        }
+
+        const baseShadesSource =
+          Array.isArray(parsedShades) && parsedShades.length > 0
+            ? parsedShades
+            : (Array.isArray(oldP.shades) && oldP.shades.length > 0
+              ? oldP.shades
+              : [{ nameAr: 'قياسي', nameEn: 'Standard', hex: '#D4AF37', stock: cleanDbStock }]);
+
+        let normalizedShades = baseShadesSource.map((sh, sIdx) => {
+          const prevSh = Array.isArray(oldP.shades) ? oldP.shades[sIdx] : null;
+          const hasShadeStockInDb =
+            sh && sh.stock !== undefined && sh.stock !== null && sh.stock !== '';
+
+          let shQty;
+          if (hasExplicitDbStock && cleanDbStock === 0) {
+            shQty = 0;
+          } else if (hasShadeStockInDb) {
+            const rawShQty = Number(sh.stock);
+            shQty = Number.isFinite(rawShQty) ? Math.max(0, rawShQty) : 0;
+          } else if (hasExplicitDbStock && baseShadesSource.length === 1) {
+            shQty = cleanDbStock;
+          } else if (prevSh && prevSh.stock !== undefined && prevSh.stock !== null && prevSh.stock !== '') {
+            shQty = Math.max(0, Number(prevSh.stock) || 0);
+          } else {
+            shQty = cleanDbStock;
+          }
+
+          return {
+            ...(prevSh || {}),
+            ...(sh || {}),
+            nameAr: (sh && (sh.nameAr || sh.name_ar || sh.name)) || (prevSh && prevSh.nameAr) || `درجة ${sIdx + 1}`,
+            nameEn: (sh && (sh.nameEn || sh.name_en || sh.name)) || (prevSh && prevSh.nameEn) || `Shade ${sIdx + 1}`,
+            hex: (sh && (sh.hex || sh.color)) || (prevSh && prevSh.hex) || '#D4AF37',
+            stock: shQty
+          };
+        });
+
+        if (hasExplicitDbStock && cleanDbStock > 0 && normalizedShades.length > 0) {
+          const shadesSum = normalizedShades.reduce((sum, s) => sum + (Math.max(0, Number(s?.stock) || 0)), 0);
+          if (shadesSum === 0) {
+            normalizedShades = normalizedShades.map((s, sIdx) => ({
+              ...s,
+              stock: sIdx === 0 ? cleanDbStock : 0
+            }));
+          }
+        }
+
+        const finalStock = hasExplicitDbStock ? cleanDbStock : (Number(p.stock) || 0);
+
         return {
           id: prodUuid,
           categoryId: p.category_id ? ensureUuid(p.category_id) : (state.categories[0] ? state.categories[0].id : ensureUuid('cat-general', 'awsa-cat-general')),
@@ -1937,10 +2050,10 @@ async function hydrateFromSupabase(options = {}) {
           returnPolicyEn: returnPolicyEn,
           price: Number(p.price) || 0,
           costPrice: costPrice,
-          stock: Number(p.stock) || 0,
+          stock: finalStock,
           thumb: p.thumb || oldP.thumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA',
           images: Array.isArray(p.images) && p.images.length > 0 ? p.images : (Array.isArray(oldP.images) && oldP.images.length > 0 ? oldP.images : [p.thumb || 'https://placehold.co/400x400/18181B/D4AF37?text=AWSA']),
-          shades: Array.isArray(p.shades) && p.shades.length > 0 ? p.shades : (Array.isArray(oldP.shades) && oldP.shades.length > 0 ? oldP.shades : [{ nameAr: 'قياسي', nameEn: 'Standard', hex: '#D4AF37', stock: Number(p.stock) || 0 }])
+          shades: normalizedShades
         };
       });
     }
@@ -8337,7 +8450,236 @@ async function submitNewCategory(event) {
       showToast(isAr ? `تم حذف المنتج: ${prod.nameAr}` : `Deleted: ${prod.nameAr}`, '🗑️');
     }
 
+let __invCloudSyncInFlight = false;
+    let __invLastCloudSyncAt = 0;
+
+let __invRenderingFromSync = false;
+
+    async function refreshInventoryProductsFromSupabase(force = false) {
+      const now = Date.now();
+      if (__invCloudSyncInFlight) return false;
+      if (!force && now - __invLastCloudSyncAt < 2500) return false;
+
+      const client =
+        (typeof getAwsaErpSupabaseClient === 'function' && getAwsaErpSupabaseClient()) ||
+        (typeof sb !== 'undefined' && sb) ||
+        window.sb ||
+        window.supabaseClient ||
+        null;
+
+      if (!client || typeof client.from !== 'function') return false;
+
+      __invCloudSyncInFlight = true;
+      try {
+        const { data: rows, error } = await client
+          .from('products')
+          .select('*');
+
+        if (error || !Array.isArray(rows)) {
+          if (error) console.warn('Inventory products fetch warning:', error);
+          return false;
+        }
+
+        __invLastCloudSyncAt = Date.now();
+        if (!Array.isArray(state.products)) state.products = [];
+
+        let changed = false;
+
+        rows.forEach((row) => {
+          if (!row) return;
+          const rowIdStr = row.id !== undefined && row.id !== null ? String(row.id).trim() : '';
+          const rowUuid = rowIdStr && typeof ensureUuid === 'function' ? ensureUuid(rowIdStr) : rowIdStr;
+          const rowSku = String(row.sku || '').trim().toLowerCase();
+          const rowNameAr = String(row.name_ar || row.name || '').trim();
+          const rowNameEn = String(row.name_en || row.name || '').trim().toLowerCase();
+          const rowPrice = Number(row.price ?? 0);
+
+          let idx = state.products.findIndex((p) => {
+            if (!p) return false;
+            const pIdStr = p.id !== undefined && p.id !== null ? String(p.id).trim() : '';
+            const pUuid = pIdStr && typeof ensureUuid === 'function' ? ensureUuid(pIdStr) : pIdStr;
+            return (rowIdStr && pIdStr === rowIdStr) || (rowUuid && pUuid === rowUuid);
+          });
+
+          if (idx < 0 && rowSku) {
+            idx = state.products.findIndex((p) => p && String(p.sku || '').trim().toLowerCase() === rowSku);
+          }
+
+          if (idx < 0 && (rowNameAr || rowNameEn)) {
+            idx = state.products.findIndex((p) => {
+              if (!p) return false;
+              const sameAr = rowNameAr && String(p.nameAr || '').trim() === rowNameAr;
+              const sameEn = rowNameEn && String(p.nameEn || '').trim().toLowerCase() === rowNameEn;
+              const samePrice = !Number.isFinite(rowPrice) || rowPrice <= 0 || Number(p.price ?? 0) === rowPrice;
+              return (sameAr || sameEn) && samePrice;
+            });
+          }
+
+          let parsedShades = [];
+          if (Array.isArray(row.shades)) parsedShades = row.shades;
+          else if (typeof row.shades === 'string' && row.shades.trim().startsWith('[')) {
+            try { parsedShades = JSON.parse(row.shades); } catch (_) {}
+          }
+
+          const hasExplicitDbStock =
+            (row.stock !== undefined && row.stock !== null && row.stock !== '') ||
+            (row.quantity !== undefined && row.quantity !== null && row.quantity !== '') ||
+            (row.qty !== undefined && row.qty !== null && row.qty !== '');
+
+          const rawDbStock =
+            (row.stock !== undefined && row.stock !== null && row.stock !== '')
+              ? Number(row.stock)
+              : ((row.quantity !== undefined && row.quantity !== null && row.quantity !== '')
+                ? Number(row.quantity)
+                : ((row.qty !== undefined && row.qty !== null && row.qty !== '')
+                  ? Number(row.qty)
+                  : 0));
+
+          const cleanDbStock = Number.isFinite(rawDbStock) ? Math.max(0, rawDbStock) : 0;
+
+          if (idx >= 0) {
+            const existing = state.products[idx] || {};
+            const baseShadesSource =
+              Array.isArray(parsedShades) && parsedShades.length > 0
+                ? parsedShades
+                : (Array.isArray(existing.shades) ? existing.shades : []);
+
+            let mergedShades = existing.shades;
+            if (Array.isArray(baseShadesSource) && baseShadesSource.length > 0) {
+              mergedShades = baseShadesSource.map((sh, sIdx) => {
+                const prevSh = Array.isArray(existing.shades) ? existing.shades[sIdx] : null;
+                const hasShadeStockInDb =
+                  sh &&
+                  ((sh.stock !== undefined && sh.stock !== null && sh.stock !== '') ||
+                   (sh.quantity !== undefined && sh.quantity !== null && sh.quantity !== ''));
+
+                let shQty;
+                if (hasExplicitDbStock && cleanDbStock === 0) {
+                  shQty = 0;
+                } else if (hasShadeStockInDb) {
+                  const rawShQty =
+                    (sh.stock !== undefined && sh.stock !== null && sh.stock !== '')
+                      ? Number(sh.stock)
+                      : Number(sh.quantity);
+                  shQty = Number.isFinite(rawShQty) ? Math.max(0, rawShQty) : 0;
+                } else if (hasExplicitDbStock && baseShadesSource.length === 1) {
+                  shQty = cleanDbStock;
+                } else if (prevSh && prevSh.stock !== undefined && prevSh.stock !== null && prevSh.stock !== '') {
+                  shQty = Math.max(0, Number(prevSh.stock) || 0);
+                } else {
+                  shQty = cleanDbStock;
+                }
+
+                return {
+                  ...(prevSh || {}),
+                  ...(sh || {}),
+                  nameAr: (sh && (sh.nameAr || sh.name_ar || sh.name)) || (prevSh && prevSh.nameAr) || `درجة ${sIdx + 1}`,
+                  nameEn: (sh && (sh.nameEn || sh.name_en || sh.name)) || (prevSh && prevSh.nameEn) || `Shade ${sIdx + 1}`,
+                  hex: (sh && (sh.hex || sh.color)) || (prevSh && prevSh.hex) || '#D4AF37',
+                  stock: shQty
+                };
+              });
+
+              if (hasExplicitDbStock && cleanDbStock > 0 && mergedShades.length > 0) {
+                const shadesSum = mergedShades.reduce((sum, s) => sum + (Math.max(0, Number(s?.stock) || 0)), 0);
+                if (shadesSum === 0) {
+                  mergedShades = mergedShades.map((s, sIdx) => ({
+                    ...s,
+                    stock: sIdx === 0 ? cleanDbStock : 0
+                  }));
+                }
+              }
+            }
+
+            const finalProductStock =
+              hasExplicitDbStock && cleanDbStock === 0
+                ? 0
+                : (hasExplicitDbStock
+                    ? cleanDbStock
+                    : (Array.isArray(mergedShades) && mergedShades.length > 0
+                        ? mergedShades.reduce((sum, s) => sum + (Math.max(0, Number(s?.stock) || 0)), 0)
+                        : cleanDbStock));
+
+            const prevTotal = typeof calcProductTotalStock === 'function'
+              ? calcProductTotalStock(existing.shades)
+              : Number(existing.stock ?? 0);
+            const nextTotal = typeof calcProductTotalStock === 'function'
+              ? calcProductTotalStock(mergedShades)
+              : finalProductStock;
+
+            if (
+              Number(existing.stock ?? 0) !== finalProductStock ||
+              prevTotal !== nextTotal ||
+              JSON.stringify(existing.shades || []) !== JSON.stringify(mergedShades || [])
+            ) {
+              changed = true;
+            }
+
+            state.products[idx] = {
+              ...existing,
+              id: existing.id || rowIdStr,
+              categoryId: row.category_id || existing.categoryId || null,
+              sku: row.sku || existing.sku || '',
+              nameAr: row.name_ar || row.name || existing.nameAr || '',
+              nameEn: row.name_en || row.name || existing.nameEn || '',
+              price: Number(row.price ?? existing.price ?? 0),
+              costPrice: Number(row.cost_price ?? existing.costPrice ?? 0),
+              stock: finalProductStock,
+              quantity: finalProductStock,
+              thumb: row.thumb || existing.thumb || '',
+              images: Array.isArray(row.images) ? row.images : existing.images,
+              shades: mergedShades
+            };
+          }
+        });
+
+        if (changed) {
+          if (typeof persistAppState === 'function') {
+            persistAppState({ syncCloud: false });
+          }
+          if (!__invRenderingFromSync && typeof renderActiveScreen === 'function') {
+            __invRenderingFromSync = true;
+            try {
+              renderActiveScreen();
+            } finally {
+              __invRenderingFromSync = false;
+            }
+          }
+        }
+        return changed;
+      } catch (err) {
+        console.warn('Inventory products fetch exception:', err);
+        return false;
+      } finally {
+        __invCloudSyncInFlight = false;
+      }
+    }
+
+    async function manualRefreshInventoryFromSupabase() {
+      const isAr = state.lang === 'ar';
+      showToast(isAr ? 'جاري تحديث الكميات من Supabase...' : 'Syncing stock from Supabase...', '🔄');
+      await refreshInventoryProductsFromSupabase(true);
+      if (!__invRenderingFromSync && typeof renderActiveScreen === 'function') {
+        __invRenderingFromSync = true;
+        try {
+          renderActiveScreen();
+        } finally {
+          __invRenderingFromSync = false;
+        }
+      }
+      showToast(isAr ? 'تم تحديث كميات المخزون من Supabase' : 'Inventory stock synced', '✅');
+    }
+
+let __invAutoSyncedOnOpen = false;
+
     function renderInventoryModule(isAr) {
+      if (!__invAutoSyncedOnOpen && typeof refreshInventoryProductsFromSupabase === 'function') {
+        __invAutoSyncedOnOpen = true;
+        Promise.resolve().then(() => {
+          refreshInventoryProductsFromSupabase(true);
+        });
+      }
+
       const activeCat = state.categories.find((c) => c.id === state.invSelectedCategory);
       const visibleProducts = activeCat
         ? state.products.filter((p) => p.categoryId === activeCat.id)
@@ -8351,6 +8693,9 @@ async function submitNewCategory(event) {
               <p class="text-[11px] sm:text-xs text-muted">${isAr ? 'أضف الأقسام والمنتجات والدرجات والكميات — وتظهر تلقائياً في الكاشير والمتجر' : 'Manage categories, products, shades & stock'}</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
+              <button type="button" onclick="manualRefreshInventoryFromSupabase()" class="px-3.5 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] font-black text-xs sm:text-sm">
+                🔄 ${isAr ? 'تحديث المخزون' : 'Sync Stock'}
+              </button>
               <button type="button" onclick="openAddCategoryModal()" class="px-4 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] font-black text-xs sm:text-sm">
                 + ${isAr ? 'إضافة قسم' : 'Add Section'}
               </button>
@@ -8447,7 +8792,7 @@ async function submitNewCategory(event) {
         </div>
       `;
     }
-// =========================================================
+        // =========================================================
     // 9. المالية والتقارير (إيرادات + مرتجعات + مصروفات + مشتريات + دائن ومدين)
     // =========================================================
     let financeActiveTab = 'overview';
