@@ -4,12 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AWSA LUXE ERP | مجموعة أوصا التجارية</title>
-  <link rel="manifest" href="./manifest.json" />
-  <meta name="theme-color" content="#D4AF37" />
-  <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="AWSA ERP" />
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Supabase JS SDK -->
@@ -20,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@500;600;700;800;900&family=Inter:wght@500;600;700;800&display=swap" rel="stylesheet" />
   <style>
-      :root {
+    :root {
       --bg-page: #0B0B0D;
       --bg-surface: #141417;
       --bg-subtle: #1D1D22;
@@ -1508,7 +1502,74 @@ async function syncStoreAndInvoiceToCloud() {
       return mapAliases[cleaned] || 'pending';
     }
 
-async function syncOrderToCloud(orderObj, includeItems = true) {
+// دوال مساعدة لخصم وإرجاع الكميات من المخزون الموحد في Supabase
+    function isCancelledOrReturnedStatus(st) {
+      const s = String(st || '').trim().toLowerCase();
+      return ['cancelled', 'canceled', 'returned', 'refunded', 'ملغي', 'ملغى', 'مرتجع', 'مسترجع'].includes(s);
+    }
+
+    async function adjustInventoryForOrderItems(itemsArr, direction = 'deduct') {
+      if (!sb || !Array.isArray(itemsArr) || itemsArr.length === 0) return true;
+      const sign = direction === 'deduct' ? -1 : 1;
+
+      for (const it of itemsArr) {
+        const qty = Math.max(1, parseInt(it.qty || it.quantity, 10) || 1);
+        const prodRef = typeof findMatchingProductForItem === 'function' ? findMatchingProductForItem(it) : null;
+        const rawProdId = it.product_id || it.productId || (prodRef && prodRef.id) || null;
+        const productUuid = rawProdId ? ensureUuid(rawProdId, `awsa-prod-item-${it.sku || it.nameAr || ''}`) : null;
+
+        // 1) تحديث المخزون في قاعدة البيانات (جدول products أو product_variants)
+        if (productUuid) {
+          const { data: prodRow } = await sb
+            .from('products')
+            .select('id, stock, quantity')
+            .eq('id', productUuid)
+            .maybeSingle();
+
+          if (prodRow) {
+            const hasStockCol = prodRow.stock !== undefined && prodRow.stock !== null;
+            const colName = hasStockCol ? 'stock' : 'quantity';
+            const currentQty = Number(prodRow[colName] ?? 0) || 0;
+            const nextQty = Math.max(0, currentQty + sign * qty);
+
+            await sb
+              .from('products')
+              .update({ [colName]: nextQty })
+              .eq('id', prodRow.id);
+          }
+        }
+
+        // 2) مزامنة الكائن المحلي للمنتج إن وجد لضمان تطابق الواجهة والمخزون الموحد
+        if (prodRef) {
+          const localQty = Number(prodRef.stock ?? prodRef.quantity ?? 0) || 0;
+          const nextLocalQty = Math.max(0, localQty + sign * qty);
+          if (prodRef.stock !== undefined) prodRef.stock = nextLocalQty;
+          if (prodRef.quantity !== undefined) prodRef.quantity = nextLocalQty;
+        }
+      }
+      return true;
+    }
+
+    async function deductStockOnceForOrder(orderObj) {
+      if (!orderObj || orderObj.__stockDeducted) return;
+      const statusNorm = typeof normalizeOrderStatus === 'function' ? normalizeOrderStatus(orderObj.status) : orderObj.status;
+      if (isCancelledOrReturnedStatus(statusNorm)) return;
+
+      const itemsArr = Array.isArray(orderObj.items) ? orderObj.items : [];
+      await adjustInventoryForOrderItems(itemsArr, 'deduct');
+      orderObj.__stockDeducted = true;
+      orderObj.__stockRestored = false;
+    }
+
+    async function restoreStockOnceForOrder(orderObj) {
+      if (!orderObj || !orderObj.__stockDeducted || orderObj.__stockRestored) return;
+      const itemsArr = Array.isArray(orderObj.items) ? orderObj.items : [];
+      await adjustInventoryForOrderItems(itemsArr, 'restore');
+      orderObj.__stockRestored = true;
+      orderObj.__stockDeducted = false;
+    }
+
+    async function syncOrderToCloud(orderObj, includeItems = true) {
       if (!sb || !orderObj) return false;
       try {
         const orderUuid = ensureUuid(orderObj.dbId || orderObj.id, `awsa-ord-${orderObj.id}`);
@@ -1537,6 +1598,8 @@ async function syncOrderToCloud(orderObj, includeItems = true) {
           ''
         ).trim() || null;
 
+        const normalizedStatus = normalizeOrderStatus(orderObj.status);
+
         const orderPayload = {
           id: orderUuid,
           order_number: String(orderObj.id || ''),
@@ -1550,7 +1613,7 @@ async function syncOrderToCloud(orderObj, includeItems = true) {
           discount_amount: discountVal,
           tax_amount: taxVal,
           total_amount: totalAmountVal,
-          status: normalizeOrderStatus(orderObj.status),
+          status: normalizedStatus,
           notes: notesText || null,
           cashier_name: resolvedCashierName,
           updated_at: nowIso
@@ -1594,6 +1657,11 @@ async function syncOrderToCloud(orderObj, includeItems = true) {
           await sb.from('order_items').upsert(itemRows, { onConflict: 'id' });
         }
 
+        // خصم المخزون تلقائياً عند مزامنة طلب نشط (متجر أو كاشير) لم يُخصم من قبل
+        if (!isCancelledOrReturnedStatus(normalizedStatus)) {
+          await deductStockOnceForOrder(orderObj);
+        }
+
         return true;
       } catch (e) {
         console.warn('Order cloud sync error:', e.message);
@@ -1601,7 +1669,7 @@ async function syncOrderToCloud(orderObj, includeItems = true) {
       }
     }
 
-async function updateOrderStatusInCloud(orderObj, newStatus) {
+    async function updateOrderStatusInCloud(orderObj, newStatus) {
       if (!sb || !orderObj) return false;
       try {
         const nowIso = new Date().toISOString();
@@ -1612,6 +1680,8 @@ async function updateOrderStatusInCloud(orderObj, newStatus) {
               .filter(Boolean)
           )
         );
+
+        let updatedOk = false;
 
         for (const idVal of candidateIds) {
           const { data, error } = await sb
@@ -1627,40 +1697,56 @@ async function updateOrderStatusInCloud(orderObj, newStatus) {
 
           if (Array.isArray(data) && data.length > 0) {
             orderObj.dbId = data[0].id;
-            return true;
+            updatedOk = true;
+            break;
           }
         }
 
-        const orderCode = String(orderObj.order_number || orderObj.id || '').trim();
-        if (orderCode) {
-          const { data: byCodeData, error: byCodeError } = await sb
-            .from('orders')
-            .update({ status: newStatus, updated_at: nowIso })
-            .eq('order_number', orderCode)
-            .select('id, status, updated_at');
+        if (!updatedOk) {
+          const orderCode = String(orderObj.order_number || orderObj.id || '').trim();
+          if (orderCode) {
+            const { data: byCodeData, error: byCodeError } = await sb
+              .from('orders')
+              .update({ status: newStatus, updated_at: nowIso })
+              .eq('order_number', orderCode)
+              .select('id, status, updated_at');
 
-          if (byCodeError) {
-            console.error('Supabase order status update by order_number error:', byCodeError);
-            return false;
-          }
+            if (byCodeError) {
+              console.error('Supabase order status update by order_number error:', byCodeError);
+              return false;
+            }
 
-          if (Array.isArray(byCodeData) && byCodeData.length > 0) {
-            orderObj.dbId = byCodeData[0].id;
-            return true;
+            if (Array.isArray(byCodeData) && byCodeData.length > 0) {
+              orderObj.dbId = byCodeData[0].id;
+              updatedOk = true;
+            }
           }
         }
 
-        if (!orderObj.dbId && orderObj.id) {
-          orderObj.dbId = ensureUuid(orderObj.id, `awsa-ord-${orderObj.id}`);
+        if (!updatedOk) {
+          if (!orderObj.dbId && orderObj.id) {
+            orderObj.dbId = ensureUuid(orderObj.id, `awsa-ord-${orderObj.id}`);
+          }
+          updatedOk = await syncOrderToCloud(orderObj, true);
         }
-        return await syncOrderToCloud(orderObj, true);
+
+        if (updatedOk) {
+          orderObj.status = newStatus;
+          // إرجاع الكميات إلى المخزون إذا أصبحت الحالة ملغياً أو مرتجعاً
+          if (isCancelledOrReturnedStatus(newStatus)) {
+            await restoreStockOnceForOrder(orderObj);
+          } else {
+            await deductStockOnceForOrder(orderObj);
+          }
+        }
+
+        return updatedOk;
       } catch (e) {
         console.warn('Order status cloud update warning:', e.message);
         return false;
       }
     }
-
-    async function syncAllStateToCloud() {
+        async function syncAllStateToCloud() {
       if (!sb) return;
       await syncCategoriesToCloud();
       await syncProductsToCloud();
@@ -3148,74 +3234,212 @@ function updateBottomNavActiveState() {
 // =========================================================
     // 2. تصميم واجهة المتجر + البنرات الترويجية + نصوص ترويجية + العملات
     // =========================================================
-    async function syncStoreDesignBundleToCloud(options = {}) {
-      const st = state.storeSettings || {};
-      const client =
-        (typeof getAwsaErpSupabaseClient === 'function' && getAwsaErpSupabaseClient()) ||
-        (typeof sb !== 'undefined' && sb) ||
-        window.sb ||
-        window.supabaseClient ||
-        null;
+    function resolveStoreDesignSupabaseClient() {
+      if (typeof getAwsaErpSupabaseClient === 'function') {
+        const c = getAwsaErpSupabaseClient();
+        if (c && typeof c.from === 'function') return c;
+      }
+      if (typeof sb !== 'undefined' && sb && typeof sb.from === 'function') return sb;
+      if (typeof supabaseClient !== 'undefined' && supabaseClient && typeof supabaseClient.from === 'function') {
+        return supabaseClient;
+      }
+      if (typeof window !== 'undefined') {
+        if (window.sb && typeof window.sb.from === 'function') return window.sb;
+        if (window.supabaseClient && typeof window.supabaseClient.from === 'function') return window.supabaseClient;
+      }
+      return null;
+    }
 
-      if (!client || typeof client.from !== 'function') return;
+    function isUuidLike(val) {
+      return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(val || '').trim());
+    }
 
-      try {
-        if (typeof syncStoreSettingsToCloud === 'function') {
-          await syncStoreSettingsToCloud(st);
-        } else {
-          await client
-            .from('erp_store_settings')
-            .upsert(
-              {
-                id: 'default',
-                store_name: st.storeName || (typeof DEFAULT_STORE_SETTINGS !== 'undefined' ? DEFAULT_STORE_SETTINGS.storeName : 'متجر أوصا'),
-                store_logo: st.storeLogo || null,
-                app_icon: st.appIcon || null,
-                carousel_enabled: st.carouselEnabled !== false,
-                currencies: Array.isArray(st.currencies) ? st.currencies : [],
-                promo_videos: Array.isArray(st.promoVideos) ? st.promoVideos : [],
-                support_phone: st.supportPhone || st.support_phone || st.callPhone || null,
-                whatsapp_phone: st.whatsappPhone || st.whatsapp_phone || null,
-                about_store_ar: st.aboutStoreAr || st.about_store_ar || st.aboutStore || null,
-                about_store_en: st.aboutStoreEn || st.about_store_en || null,
-                updated_at: new Date().toISOString()
-              },
-              { onConflict: 'id' }
-            );
+    function resolveBannerDbUuid(rawId, fallbackSeed = '') {
+      const candidate = String(rawId || '').trim();
+      if (isUuidLike(candidate)) return candidate;
+      if (typeof ensureUuid === 'function') {
+        return ensureUuid(candidate || fallbackSeed || `awsa-banner-${Date.now()}`);
+      }
+      if (typeof generateUuidV4 === 'function') {
+        return generateUuidV4();
+      }
+      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        const v = c === 'x' ? r : (r & 0x3) | 0x8;
+        return v.toString(16);
+      });
+    }
+
+    async function ensurePermanentMediaUrl(fileOrUrl, folder = 'store-banners', isVideo = false) {
+      if (typeof fileOrUrl === 'string') {
+        const trimmed = fileOrUrl.trim();
+        if (!trimmed || trimmed.startsWith('blob:')) {
+          throw new Error('Temporary blob URL is not allowed for persistent storage');
         }
+        return trimmed;
+      }
 
-        if (options.syncBanners && Array.isArray(st.promoBanners)) {
-          if (typeof syncStoreBannerToCloud === 'function') {
-            for (let i = 0; i < st.promoBanners.length; i++) {
-              await syncStoreBannerToCloud(st.promoBanners[i], i);
-            }
-          } else {
-            for (let i = 0; i < st.promoBanners.length; i++) {
-              const bn = st.promoBanners[i];
-              const bannerId = bn.dbId || bn.id || (typeof generateUuidV4 === 'function' ? generateUuidV4() : `banner-${i}`);
-              bn.id = bannerId;
-              bn.dbId = bannerId;
-              await client
-                .from('store_banners')
-                .upsert(
-                  {
-                    id: bannerId,
-                    image_url: bn.url,
-                    url: bn.url,
-                    title: bn.title || 'عرض ترويجي',
-                    title_ar: bn.promoText || bn.title_ar || bn.title || 'عرض ترويجي',
-                    subtitle_ar: bn.promoText || bn.subtitle_ar || '',
-                    promo_text: bn.promoText || bn.title_ar || '',
-                    is_active: bn.is_active !== false,
-                    sort_order: i
-                  },
-                  { onConflict: 'id' }
-                );
-            }
+      const file = fileOrUrl;
+      if (!file) {
+        throw new Error('Missing media file');
+      }
+
+      let uploadedUrl = '';
+      if (!isVideo && typeof uploadImageFromStudio === 'function') {
+        uploadedUrl = await uploadImageFromStudio(file, folder);
+      } else if (typeof uploadFileToSupabaseStorage === 'function') {
+        uploadedUrl = await uploadFileToSupabaseStorage(file, folder);
+      } else if (typeof uploadImageFromStudio === 'function') {
+        uploadedUrl = await uploadImageFromStudio(file, folder);
+      }
+
+      const cleanUrl = String(uploadedUrl || '').trim();
+      if (!cleanUrl || cleanUrl.startsWith('blob:')) {
+        throw new Error('Uploaded media URL is missing or temporary');
+      }
+      return cleanUrl;
+    }
+
+    async function syncStoreDesignBundleToCloud(options = {}) {
+      state.storeSettings = state.storeSettings || (typeof DEFAULT_STORE_SETTINGS !== 'undefined' ? { ...DEFAULT_STORE_SETTINGS } : {});
+      const st = state.storeSettings;
+      const client = resolveStoreDesignSupabaseClient();
+
+      if (!client) {
+        throw new Error('Supabase client is unavailable');
+      }
+
+      const safeCurrencies = Array.isArray(st.currencies) ? st.currencies : [];
+      const safeVideos = Array.isArray(st.promoVideos) ? st.promoVideos : [];
+      const safeBanners = Array.isArray(st.promoBanners)
+        ? st.promoBanners
+            .filter((bn) => bn && String(bn.url || bn.image_url || '').trim() && !String(bn.url || bn.image_url || '').trim().startsWith('blob:'))
+            .map((bn, idx) => {
+              const imgUrl = String(bn.url || bn.image_url || '').trim();
+              const bannerUuid = resolveBannerDbUuid(bn.dbId || bn.id, `${imgUrl}-${idx}`);
+              const promoTxt = String(bn.promoText ?? bn.title_ar ?? bn.subtitle_ar ?? '').trim();
+              return {
+                ...bn,
+                id: bannerUuid,
+                dbId: bannerUuid,
+                url: imgUrl,
+                image_url: imgUrl,
+                promoText: promoTxt,
+                title_ar: promoTxt || String(bn.title_ar || bn.title || 'عرض ترويجي').trim(),
+                subtitle_ar: promoTxt,
+                is_active: bn.is_active !== false,
+                sort_order: idx
+              };
+            })
+        : [];
+
+      st.promoBanners = safeBanners;
+      st.currencies = safeCurrencies;
+      st.promoVideos = safeVideos;
+
+      const settingsPayload = {
+        id: 'default',
+        store_name: st.storeName || (typeof DEFAULT_STORE_SETTINGS !== 'undefined' ? DEFAULT_STORE_SETTINGS.storeName : 'متجر أوصا'),
+        store_logo: st.storeLogo && !String(st.storeLogo).startsWith('blob:') ? st.storeLogo : null,
+        app_icon: st.appIcon && !String(st.appIcon).startsWith('blob:') ? st.appIcon : null,
+        carousel_enabled: st.carouselEnabled !== false,
+        currencies: safeCurrencies,
+        promo_banners: safeBanners,
+        promo_videos: safeVideos,
+        support_phone: st.supportPhone || st.support_phone || st.callPhone || null,
+        whatsapp_phone: st.whatsappPhone || st.whatsapp_phone || null,
+        about_store_ar: st.aboutStoreAr || st.about_store_ar || st.aboutStore || null,
+        about_store_en: st.aboutStoreEn || st.about_store_en || null
+      };
+
+      const { error: settingsError } = await client
+        .from('erp_store_settings')
+        .upsert(settingsPayload, { onConflict: 'id' });
+
+      if (settingsError) {
+        console.error('erp_store_settings upsert error:', settingsError);
+        throw settingsError;
+      }
+
+      if (options.syncBanners && safeBanners.length > 0) {
+        for (let i = 0; i < safeBanners.length; i++) {
+          const bn = safeBanners[i];
+          const bannerUuid = resolveBannerDbUuid(bn.dbId || bn.id, `${bn.image_url}-${i}`);
+          bn.id = bannerUuid;
+          bn.dbId = bannerUuid;
+
+          const bannerRow = {
+            id: bannerUuid,
+            title_ar: bn.title_ar || bn.promoText || 'عرض ترويجي',
+            title_en: bn.title_en || null,
+            subtitle_ar: bn.subtitle_ar || bn.promoText || null,
+            subtitle_en: bn.subtitle_en || null,
+            image_url: bn.image_url,
+            sort_order: i,
+            is_active: bn.is_active !== false
+          };
+
+          const { data: savedBanner, error: bannerError } = await client
+            .from('store_banners')
+            .upsert(bannerRow, { onConflict: 'id' })
+            .select()
+            .single();
+
+          if (bannerError) {
+            console.error('store_banners upsert error:', bannerError);
+            throw bannerError;
+          }
+
+          if (savedBanner) {
+            bn.id = savedBanner.id || bannerUuid;
+            bn.dbId = savedBanner.id || bannerUuid;
+            bn.url = savedBanner.image_url || bn.image_url;
+            bn.image_url = savedBanner.image_url || bn.image_url;
+            bn.title_ar = savedBanner.title_ar ?? bn.title_ar;
+            bn.subtitle_ar = savedBanner.subtitle_ar ?? bn.subtitle_ar;
+            bn.is_active = savedBanner.is_active !== false;
           }
         }
-      } catch (err) {
-        console.warn('Store design sync warning:', err);
+
+        // تحديث promo_banners في erp_store_settings بمعرفات وروابط البنرات المعتمدة
+        const { error: refreshSettingsError } = await client
+          .from('erp_store_settings')
+          .upsert(
+            {
+              id: 'default',
+              promo_banners: safeBanners,
+              currencies: safeCurrencies,
+              promo_videos: safeVideos
+            },
+            { onConflict: 'id' }
+          );
+
+        if (refreshSettingsError) {
+          console.error('erp_store_settings promo_banners update error:', refreshSettingsError);
+          throw refreshSettingsError;
+        }
+      }
+
+      if (typeof persistAppState === 'function') {
+        persistAppState();
+      }
+    }
+
+    async function deleteBannerRecordFromSupabase(banner) {
+      if (!banner) return;
+      const client = resolveStoreDesignSupabaseClient();
+      if (!client) return;
+
+      const targetId = String(banner.dbId || banner.id || '').trim();
+      if (isUuidLike(targetId)) {
+        const { error } = await client
+          .from('store_banners')
+          .delete()
+          .eq('id', targetId);
+        if (error) {
+          console.error('store_banners delete error:', error);
+          throw error;
+        }
       }
     }
 
@@ -3225,19 +3449,18 @@ function updateBottomNavActiveState() {
       const isAr = state.lang === 'ar';
       showToast(isAr ? 'جاري رفع الملف وحفظه...' : 'Uploading asset...', '⏳');
       try {
-        const url = await uploadImageFromStudio(file, 'store-brand');
-        if (!url) return;
+        const url = await ensurePermanentMediaUrl(file, 'store-brand', false);
         state.storeSettings = {
           ...(state.storeSettings || {}),
           [targetField]: url
         };
-        persistAppState();
         await syncStoreDesignBundleToCloud({ syncBanners: false });
-        updateBrandHeaderVisuals();
+        if (typeof updateBrandHeaderVisuals === 'function') updateBrandHeaderVisuals();
         renderActiveScreen();
         showToast(isAr ? 'تم التحديث والحفظ بنجاح' : 'Saved successfully', '✅');
       } catch (e) {
-        showToast(isAr ? 'تعذر رفع الصورة' : 'Upload failed', '⚠️');
+        console.error('handleStoreBrandAssetUpload error:', e);
+        showToast(isAr ? 'تعذر رفع الصورة أو حفظها بشكل دائم' : 'Upload or save failed', '⚠️');
       }
       event.target.value = '';
     }
@@ -3248,35 +3471,44 @@ function updateBottomNavActiveState() {
       const isAr = state.lang === 'ar';
       const customText = (document.getElementById('sd-new-banner-text')?.value || '').trim();
       showToast(isAr ? `جاري رفع ${files.length} صور ترويجية...` : `Uploading ${files.length} banners...`, '⏳');
+
+      const prevBanners = Array.isArray(state.storeSettings?.promoBanners)
+        ? [...state.storeSettings.promoBanners]
+        : [];
+
       try {
         if (!Array.isArray(state.storeSettings.promoBanners)) state.storeSettings.promoBanners = [];
-        let addedCount = 0;
+        const newlyAdded = [];
+
         for (const f of files) {
-          const url = await uploadImageFromStudio(f, 'store-banners');
-          if (url) {
-            const bUuid = generateUuidV4();
-            const newBanner = {
-              id: bUuid,
-              dbId: bUuid,
-              url,
-              title: f.name || 'عرض ترويجي',
-              title_ar: customText || f.name || 'عرض ترويجي',
-              subtitle_ar: customText,
-              promoText: customText,
-              is_active: true
-            };
-            state.storeSettings.promoBanners.push(newBanner);
-            addedCount++;
-          }
+          const url = await ensurePermanentMediaUrl(f, 'store-banners', false);
+          const bUuid = resolveBannerDbUuid('', `${f.name}-${Date.now()}-${Math.random()}`);
+          const newBanner = {
+            id: bUuid,
+            dbId: bUuid,
+            url,
+            image_url: url,
+            title: f.name || 'عرض ترويجي',
+            title_ar: customText || f.name || 'عرض ترويجي',
+            subtitle_ar: customText,
+            promoText: customText,
+            is_active: true
+          };
+          newlyAdded.push(newBanner);
         }
-        if (addedCount > 0) {
-          persistAppState();
+
+        if (newlyAdded.length > 0) {
+          state.storeSettings.promoBanners = [...state.storeSettings.promoBanners, ...newlyAdded];
           await syncStoreDesignBundleToCloud({ syncBanners: true });
           renderActiveScreen();
           showToast(isAr ? 'تمت إضافة الصور الترويجية وحفظها بنجاح' : 'Promo banners saved', '🎉');
         }
       } catch (e) {
-        showToast(isAr ? 'تعذر رفع البنرات' : 'Banner upload failed', '⚠️');
+        console.error('handleStorePromoBannersUpload error:', e);
+        state.storeSettings.promoBanners = prevBanners;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر حفظ البنرات في قاعدة البيانات' : 'Banner save failed', '⚠️');
       }
       event.target.value = '';
     }
@@ -3286,7 +3518,7 @@ function updateBottomNavActiveState() {
       state.storeSettings.promoBanners[idx].promoText = val;
       state.storeSettings.promoBanners[idx].title_ar = val;
       state.storeSettings.promoBanners[idx].subtitle_ar = val;
-      persistAppState();
+      if (typeof persistAppState === 'function') persistAppState();
     }
 
     async function removeStorePromoBanner(idx) {
@@ -3305,14 +3537,25 @@ function updateBottomNavActiveState() {
       });
       if (!confirmed) return;
 
-      const [removed] = state.storeSettings.promoBanners.splice(idx, 1);
-      persistAppState();
-      if (removed && typeof deleteStoreBannerFromCloud === 'function') {
-        await deleteStoreBannerFromCloud(removed);
+      const prevBanners = [...state.storeSettings.promoBanners];
+      try {
+        const [removed] = state.storeSettings.promoBanners.splice(idx, 1);
+        if (removed) {
+          if (typeof deleteStoreBannerFromCloud === 'function') {
+            await deleteStoreBannerFromCloud(removed);
+          }
+          await deleteBannerRecordFromSupabase(removed);
+        }
+        await syncStoreDesignBundleToCloud({ syncBanners: false });
+        renderActiveScreen();
+        showToast(isAr ? 'تم حذف الصورة الترويجية بنجاح' : 'Banner deleted', '🗑️');
+      } catch (e) {
+        console.error('removeStorePromoBanner error:', e);
+        state.storeSettings.promoBanners = prevBanners;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر حذف البنر من قاعدة البيانات' : 'Failed to delete banner', '⚠️');
       }
-      await syncStoreDesignBundleToCloud({ syncBanners: false });
-      renderActiveScreen();
-      showToast(isAr ? 'تم حذف الصورة الترويجية بنجاح' : 'Banner deleted', '🗑️');
     }
 
     async function handleStorePromoVideoUpload(event) {
@@ -3321,8 +3564,11 @@ function updateBottomNavActiveState() {
       const isAr = state.lang === 'ar';
       const customText = (document.getElementById('sd-new-video-text')?.value || '').trim();
       showToast(isAr ? 'جاري رفع مقطع الفيديو...' : 'Uploading video...', '⏳');
+      const prevVideos = Array.isArray(state.storeSettings?.promoVideos)
+        ? [...state.storeSettings.promoVideos]
+        : [];
       try {
-        const videoUrl = await uploadFileToSupabaseStorage(file, 'store-videos');
+        const videoUrl = await ensurePermanentMediaUrl(file, 'store-videos', true);
         if (!Array.isArray(state.storeSettings.promoVideos)) state.storeSettings.promoVideos = [];
         state.storeSettings.promoVideos.push({
           id: 'VID-' + Date.now(),
@@ -3330,12 +3576,15 @@ function updateBottomNavActiveState() {
           title: file.name || 'فيديو عرض ترويجي',
           promoText: customText
         });
-        persistAppState();
         await syncStoreDesignBundleToCloud({ syncBanners: false });
         renderActiveScreen();
         showToast(isAr ? 'تم رفع مقطع الفيديو والنص الترويجي بنجاح' : 'Promo video & text uploaded', '🎬');
       } catch (e) {
-        showToast(isAr ? 'تعذر رفع الفيديو (تأكد من حجم الملف)' : 'Video upload failed', '⚠️');
+        console.error('handleStorePromoVideoUpload error:', e);
+        state.storeSettings.promoVideos = prevVideos;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر رفع الفيديو أو حفظه' : 'Video upload failed', '⚠️');
       }
       event.target.value = '';
     }
@@ -3343,7 +3592,7 @@ function updateBottomNavActiveState() {
     function updatePromoVideoText(idx, val) {
       if (!Array.isArray(state.storeSettings.promoVideos) || !state.storeSettings.promoVideos[idx]) return;
       state.storeSettings.promoVideos[idx].promoText = val;
-      persistAppState();
+      if (typeof persistAppState === 'function') persistAppState();
     }
 
     async function removeStorePromoVideo(idx) {
@@ -3362,11 +3611,19 @@ function updateBottomNavActiveState() {
       });
       if (!confirmed) return;
 
-      state.storeSettings.promoVideos.splice(idx, 1);
-      persistAppState();
-      await syncStoreDesignBundleToCloud({ syncBanners: false });
-      renderActiveScreen();
-      showToast(isAr ? 'تم حذف مقطع الفيديو بنجاح' : 'Video removed', '🗑️');
+      const prevVideos = [...state.storeSettings.promoVideos];
+      try {
+        state.storeSettings.promoVideos.splice(idx, 1);
+        await syncStoreDesignBundleToCloud({ syncBanners: false });
+        renderActiveScreen();
+        showToast(isAr ? 'تم حذف مقطع الفيديو بنجاح' : 'Video removed', '🗑️');
+      } catch (e) {
+        console.error('removeStorePromoVideo error:', e);
+        state.storeSettings.promoVideos = prevVideos;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر حذف الفيديو من قاعدة البيانات' : 'Failed to remove video', '⚠️');
+      }
     }
 
     async function addStoreCurrencyItem() {
@@ -3391,6 +3648,7 @@ function updateBottomNavActiveState() {
       }
 
       if (!Array.isArray(state.storeSettings.currencies)) state.storeSettings.currencies = [];
+      const prevCurrencies = [...state.storeSettings.currencies];
 
       const existingIdx = state.storeSettings.currencies.findIndex((c) => String(c.code).toUpperCase() === code);
       const currObj = { code, nameAr, nameEn: code, symbolAr, rateToYer, active: true };
@@ -3398,10 +3656,17 @@ function updateBottomNavActiveState() {
       if (existingIdx >= 0) state.storeSettings.currencies[existingIdx] = currObj;
       else state.storeSettings.currencies.push(currObj);
 
-      persistAppState();
-      await syncStoreDesignBundleToCloud({ syncBanners: false });
-      renderActiveScreen();
-      showToast(isAr ? `تم حفظ عملة ${nameAr} (1 ${code} = ${rateToYer} ر.ي)` : `Saved ${code}`, '💱');
+      try {
+        await syncStoreDesignBundleToCloud({ syncBanners: false });
+        renderActiveScreen();
+        showToast(isAr ? `تم حفظ عملة ${nameAr} (1 ${code} = ${rateToYer} ر.ي)` : `Saved ${code}`, '💱');
+      } catch (e) {
+        console.error('addStoreCurrencyItem error:', e);
+        state.storeSettings.currencies = prevCurrencies;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر حفظ العملة في قاعدة البيانات' : 'Failed to save currency', '⚠️');
+      }
     }
 
     async function updateStoreCurrencyRate(idx, newRateRaw) {
@@ -3429,19 +3694,36 @@ function updateBottomNavActiveState() {
         return;
       }
 
+      const prevRate = curr.rateToYer;
       state.storeSettings.currencies[idx].rateToYer = rate;
-      persistAppState();
-      await syncStoreDesignBundleToCloud({ syncBanners: false });
-      renderActiveScreen();
-      showToast(isAr ? 'تم تحديث سعر الصرف بنجاح' : 'Exchange rate updated', '💱');
+      try {
+        await syncStoreDesignBundleToCloud({ syncBanners: false });
+        renderActiveScreen();
+        showToast(isAr ? 'تم تحديث سعر الصرف بنجاح' : 'Exchange rate updated', '💱');
+      } catch (e) {
+        console.error('updateStoreCurrencyRate error:', e);
+        state.storeSettings.currencies[idx].rateToYer = prevRate;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر تحديث سعر الصرف في قاعدة البيانات' : 'Failed to update exchange rate', '⚠️');
+      }
     }
 
     async function toggleStoreCurrencyActive(idx) {
       if (!state.storeSettings.currencies || !state.storeSettings.currencies[idx]) return;
-      state.storeSettings.currencies[idx].active = state.storeSettings.currencies[idx].active === false;
-      persistAppState();
-      await syncStoreDesignBundleToCloud({ syncBanners: false });
-      renderActiveScreen();
+      const isAr = state.lang === 'ar';
+      const prevVal = state.storeSettings.currencies[idx].active;
+      state.storeSettings.currencies[idx].active = prevVal === false;
+      try {
+        await syncStoreDesignBundleToCloud({ syncBanners: false });
+        renderActiveScreen();
+      } catch (e) {
+        console.error('toggleStoreCurrencyActive error:', e);
+        state.storeSettings.currencies[idx].active = prevVal;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر تحديث حالة العملة' : 'Failed to toggle currency', '⚠️');
+      }
     }
 
     async function removeStoreCurrencyItem(idx) {
@@ -3460,12 +3742,22 @@ function updateBottomNavActiveState() {
       });
       if (!confirmed) return;
 
-      state.storeSettings.currencies.splice(idx, 1);
-      if (removed && state.storeSelectedCurrency === removed.code) state.storeSelectedCurrency = 'YER';
-      persistAppState();
-      await syncStoreDesignBundleToCloud({ syncBanners: false });
-      renderActiveScreen();
-      showToast(isAr ? 'تم حذف العملة بنجاح' : 'Currency removed', '🗑️');
+      const prevCurrencies = [...state.storeSettings.currencies];
+      const prevSelectedCurr = state.storeSelectedCurrency;
+      try {
+        state.storeSettings.currencies.splice(idx, 1);
+        if (removed && state.storeSelectedCurrency === removed.code) state.storeSelectedCurrency = 'YER';
+        await syncStoreDesignBundleToCloud({ syncBanners: false });
+        renderActiveScreen();
+        showToast(isAr ? 'تم حذف العملة بنجاح' : 'Currency removed', '🗑️');
+      } catch (e) {
+        console.error('removeStoreCurrencyItem error:', e);
+        state.storeSettings.currencies = prevCurrencies;
+        state.storeSelectedCurrency = prevSelectedCurr;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر حذف العملة من قاعدة البيانات' : 'Failed to remove currency', '⚠️');
+      }
     }
 
     async function saveStoreDesignSettingsForm(event) {
@@ -3501,13 +3793,24 @@ function updateBottomNavActiveState() {
         });
       }
 
+      const prevName = state.storeSettings.storeName;
+      const prevCarousel = state.storeSettings.carouselEnabled;
       state.storeSettings.storeName = nameVal || DEFAULT_STORE_SETTINGS.storeName;
       state.storeSettings.carouselEnabled = carouselVal;
-      persistAppState();
-      await syncStoreDesignBundleToCloud({ syncBanners: true });
-      updateBrandHeaderVisuals();
-      renderActiveScreen();
-      showToast(isAr ? 'تم حفظ تصميم المتجر والبنرات والعملات بنجاح' : 'Store design, banners & currencies saved', '✅');
+
+      try {
+        await syncStoreDesignBundleToCloud({ syncBanners: true });
+        if (typeof updateBrandHeaderVisuals === 'function') updateBrandHeaderVisuals();
+        renderActiveScreen();
+        showToast(isAr ? 'تم حفظ تصميم المتجر والبنرات والعملات بنجاح' : 'Store design, banners & currencies saved', '✅');
+      } catch (e) {
+        console.error('saveStoreDesignSettingsForm error:', e);
+        state.storeSettings.storeName = prevName;
+        state.storeSettings.carouselEnabled = prevCarousel;
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تعذر حفظ إعدادات المتجر في قاعدة البيانات' : 'Failed to save store settings', '⚠️');
+      }
     }
 
     window.saveStoreSupportAndAboutSettings = async function () {
@@ -3559,13 +3862,8 @@ function updateBottomNavActiveState() {
         try { persistAppState(); } catch (_) {}
       }
 
-      const client =
-        (typeof getAwsaErpSupabaseClient === 'function' && getAwsaErpSupabaseClient()) ||
-        window.sb ||
-        window.supabaseClient ||
-        null;
-
-      if (!client || typeof client.from !== 'function') {
+      const client = resolveStoreDesignSupabaseClient();
+      if (!client) {
         if (typeof showToast === 'function') {
           showToast(isAr ? 'تعذر الاتصال بالنظام' : 'Connection unavailable', '⚠️');
         }
@@ -3789,7 +4087,7 @@ function updateBottomNavActiveState() {
                   <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                     ${banners.map((bn, idx) => `
                       <div class="relative rounded-2xl overflow-hidden border border-[#D4AF37]/40 jarir-card flex flex-col justify-between">
-                        <img src="${escapeHtmlAttr(bn.url)}" alt="Banner ${idx + 1}" class="w-full h-36 object-cover" />
+                        <img src="${escapeHtmlAttr(bn.url || bn.image_url || '')}" alt="Banner ${idx + 1}" class="w-full h-36 object-cover" />
                         <div class="p-3 space-y-2">
                           <label class="block text-[10px] font-extrabold text-muted">${isAr ? 'النص الترويجي الظاهر للعميل:' : 'Customer Promo Text:'}</label>
                           <input id="sd-banner-text-${idx}" type="text" value="${escapeHtmlAttr(bn.promoText || bn.title_ar || '')}"
@@ -3947,7 +4245,7 @@ function updateBottomNavActiveState() {
         </div>
       `;
     }
-    // =========================================================
+        // =========================================================
     // واجهة المتجر الإلكتروني للعميل + إظهار جميع الطلبات الملغية
     // =========================================================
     function openCustomerStorefront() {
@@ -7324,11 +7622,42 @@ async function exportOrderInvoiceAndOpenWhatsapp(orderId) {
       pushAppHistoryState(false);
     }
 
-    async function changeOrderStatus(orderId, newStatus) {
+async function changeOrderStatus(orderId, newStatus) {
       const ord = state.orders.find((o) => o.id === orderId);
       if (!ord) return;
+
+      const prevStatus = String(ord.status || 'pending').trim().toLowerCase();
+      const nextStatus = String(newStatus || '').trim().toLowerCase();
+      const isPosOrder = String(ord.source || '').trim().toLowerCase() === 'pos';
+
+      const fulfillmentActiveStatuses = ['packing', 'ready', 'shipped', 'delivered', 'confirmed', 'preparing'];
+      const cancelOrReturnStatuses = ['cancelled', 'canceled', 'returned', 'refunded'];
+
       ord.status = newStatus;
       ord.updatedAt = new Date().toISOString();
+
+      // خصم المخزون لمرة واحدة عند بدء تجهيز/تأكيد/شحن/تسليم طلب المتجر (وليس فواتير الكاشير لأنها تُخصم مسبقاً)
+      if (!isPosOrder && fulfillmentActiveStatuses.includes(nextStatus) && !ord.__stockDeducted) {
+        if (typeof deductStockOnceForOrder === 'function') {
+          await deductStockOnceForOrder(ord);
+        } else if (typeof adjustInventoryForOrderItems === 'function') {
+          await adjustInventoryForOrderItems(Array.isArray(ord.items) ? ord.items : [], 'deduct');
+          ord.__stockDeducted = true;
+          ord.__stockRestored = false;
+        }
+      }
+
+      // إرجاع المخزون لمرة واحدة إذا تم إلغاء أو إرجاع طلب سبق خصم مخزونه
+      if (cancelOrReturnStatuses.includes(nextStatus) && ord.__stockDeducted && !ord.__stockRestored) {
+        if (typeof restoreStockOnceForOrder === 'function') {
+          await restoreStockOnceForOrder(ord);
+        } else if (typeof adjustInventoryForOrderItems === 'function') {
+          await adjustInventoryForOrderItems(Array.isArray(ord.items) ? ord.items : [], 'restore');
+          ord.__stockRestored = true;
+          ord.__stockDeducted = false;
+        }
+      }
+
       persistAppState();
       await updateOrderStatusInCloud(ord, newStatus);
       renderActiveScreen();
@@ -9619,266 +9948,195 @@ async function submitNewCategory(event) {
       `;
     }
 
-    // =========================================================
-    // 10. الموارد البشرية (إضافة + صفحة تفاصيل مستقلة للتعديل والحذف)
-    // =========================================================
-    function openAddEmployeeModal() {
-      const isAr = state.lang === 'ar';
-      const nextNum = 'AW-' + String(Math.floor(200 + Math.random() * 799));
-
-      document.getElementById('hr-employee-modal-content').innerHTML = `
-        <div class="flex items-center justify-between pb-3 border-b border-theme">
-          <h3 class="text-lg sm:text-xl font-black">${isAr ? 'إضافة موظف جديد (ريال يمني)' : 'Add Employee (YER)'}</h3>
-          <button type="button" onclick="closeAddEmployeeModal()" class="w-9 h-9 rounded-xl jarir-subtle font-black text-sm">✕</button>
-        </div>
-
-        <form onsubmit="submitNewEmployee(event)" class="space-y-4">
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'الاسم الثلاثي *' : 'Full Name *'}</label>
-              <input id="emp-name" type="text" required class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'الرقم الوظيفي *' : 'Employee ID *'}</label>
-              <input id="emp-id" type="text" required value="${escapeHtmlAttr(nextNum)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-mono font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'رقم الجوال *' : 'Phone *'}</label>
-              <input id="emp-phone" type="tel" required placeholder="777xxxxxx" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-mono font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'المسمى الوظيفي *' : 'Job Title *'}</label>
-              <input id="emp-job" type="text" required placeholder="${isAr ? 'مثال: محاسب أو كاشير' : 'e.g. Cashier'}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'القسم' : 'Department'}</label>
-              <input id="emp-dept" type="text" value="${isAr ? 'المبيعات والعمليات' : 'Operations'}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'الراتب (ريال يمني) *' : 'Salary (YER) *'}</label>
-              <input id="emp-salary" type="number" min="0" required value="120000" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-black text-xs sm:text-sm focus:outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'ساعات الدوام' : 'Work Hours'}</label>
-              <input id="emp-hours" type="text" value="${isAr ? '8 ساعات' : '8 hrs'}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-          </div>
-
-          <div class="flex justify-end gap-2.5 pt-2">
-            <button type="button" onclick="closeAddEmployeeModal()" class="px-4 py-3 rounded-2xl jarir-subtle font-extrabold text-xs sm:text-sm">${isAr ? 'إلغاء' : 'Cancel'}</button>
-            <button type="submit" class="jarir-primary-btn px-6 py-3 rounded-2xl text-xs sm:text-sm font-black">${isAr ? 'حفظ الموظف' : 'Save Employee'}</button>
-          </div>
-        </form>
-      `;
-
-      document.getElementById('hr-employee-modal').classList.remove('hidden');
-      pushAppHistoryState(false);
-    }
-
-    function closeAddEmployeeModal() {
-      document.getElementById('hr-employee-modal').classList.add('hidden');
-      pushAppHistoryState(false);
-    }
-
-    async function submitNewEmployee(event) {
-      event.preventDefault();
-      const isAr = state.lang === 'ar';
-      const empCode = (document.getElementById('emp-id').value || '').trim();
-      const name = (document.getElementById('emp-name').value || '').trim();
-      const phone = (document.getElementById('emp-phone').value || '').trim();
-      const jobTitle = (document.getElementById('emp-job').value || '').trim();
-      const department = (document.getElementById('emp-dept').value || '').trim() || 'عام';
-      const salary = parseFloat(document.getElementById('emp-salary').value) || 0;
-      const workHours = (document.getElementById('emp-hours').value || '').trim() || '8 ساعات';
-
-      const newEmp = {
-        id: empCode,
-        dbId: ensureUuid(`awsa-emp-${empCode}-${Date.now()}`),
-        empCode,
-        empNumber: empCode,
-        name,
-        fullName: name,
-        phone,
-        jobTitle,
-        department,
-        salary,
-        defaultSalary: salary,
-        workHours,
-        active: true,
-        isActive: true
-      };
-
-      if (!Array.isArray(state.hrEmployees)) state.hrEmployees = [];
-      state.hrEmployees.unshift(newEmp);
-      persistAppState();
-      if (typeof syncHrEmployeeToCloud === 'function') {
-        await syncHrEmployeeToCloud(newEmp);
-      }
-      closeAddEmployeeModal();
-      renderActiveScreen();
-      showToast(isAr ? `تمت إضافة الموظف: ${name}` : `Added employee: ${name}`, '✅');
-    }
-
-    function openEmployeeDetailPage(empId) {
-      const emp = state.hrEmployees.find((e) => e.id === empId || e.dbId === empId);
-      if (!emp) return;
-      state.activeHrEmployeeId = emp.id;
-      const isAr = state.lang === 'ar';
-      const safeId = escapeHtmlAttr(emp.id);
-
-      document.getElementById('hr-employee-detail-content').innerHTML = `
-        <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-theme">
-          <div>
-            <span class="text-xs font-extrabold jarir-accent-text uppercase">EMPLOYEE PROFILE & MANAGEMENT</span>
-            <h2 class="text-xl sm:text-2xl font-black">${escapeHtmlAttr(emp.name)} <span class="text-xs font-mono text-muted">(${safeId})</span></h2>
-          </div>
-          <div class="flex items-center gap-2">
-            <button type="button" onclick="deleteEmployeeById('${safeId}')" class="px-4 py-2.5 rounded-2xl bg-red-600 text-white font-black text-xs sm:text-sm hover:bg-red-700 transition">
-              🗑️ ${isAr ? 'حذف الموظف' : 'Delete Employee'}
-            </button>
-            <button type="button" onclick="closeEmployeeDetailPage()" class="px-4 py-2.5 rounded-2xl jarir-card hover:border-[#D4AF37] font-extrabold text-xs sm:text-sm">
-              ✕ ${isAr ? 'إغلاق والعودة' : 'Close'}
-            </button>
-          </div>
-        </div>
-
-        <form onsubmit="saveEmployeeDetailEdits(event, '${safeId}')" class="jarir-card rounded-3xl p-5 sm:p-7 space-y-4">
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'الاسم الثلاثي *' : 'Full Name *'}</label>
-              <input id="edit-emp-name" type="text" required value="${escapeHtmlAttr(emp.name)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'الرقم الوظيفي *' : 'Employee ID *'}</label>
-              <input id="edit-emp-code" type="text" required value="${escapeHtmlAttr(emp.empCode || emp.id)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-mono font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'رقم الجوال *' : 'Phone *'}</label>
-              <input id="edit-emp-phone" type="tel" required value="${escapeHtmlAttr(emp.phone || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-mono font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'المسمى الوظيفي *' : 'Job Title *'}</label>
-              <input id="edit-emp-job" type="text" required value="${escapeHtmlAttr(emp.jobTitle || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'القسم' : 'Department'}</label>
-              <input id="edit-emp-dept" type="text" value="${escapeHtmlAttr(emp.department || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'الراتب (ريال يمني) *' : 'Salary (YER) *'}</label>
-              <input id="edit-emp-salary" type="number" min="0" required value="${escapeHtmlAttr(emp.salary || 0)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-black text-xs sm:text-sm focus:outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-extrabold mb-1">${isAr ? 'ساعات الدوام' : 'Work Hours'}</label>
-              <input id="edit-emp-hours" type="text" value="${escapeHtmlAttr(emp.workHours || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
-            </div>
-          </div>
-
-          <div class="flex justify-end gap-2.5 pt-2">
-            <button type="submit" class="jarir-primary-btn px-6 py-3 rounded-2xl text-xs sm:text-sm font-black">
-              ✓ ${isAr ? 'حفظ التعديلات' : 'Save Changes'}
-            </button>
-          </div>
-        </form>
-      `;
-
-      document.getElementById('hr-employee-detail-modal').classList.remove('hidden');
-      pushAppHistoryState(false);
-    }
-
-    function closeEmployeeDetailPage() {
-      state.activeHrEmployeeId = null;
-      document.getElementById('hr-employee-detail-modal').classList.add('hidden');
-      pushAppHistoryState(false);
-    }
-
-    async function saveEmployeeDetailEdits(event, empId) {
-      event.preventDefault();
-      const idx = state.hrEmployees.findIndex((e) => e.id === empId);
-      if (idx === -1) return;
-      const isAr = state.lang === 'ar';
-
-      const name = (document.getElementById('edit-emp-name').value || '').trim();
-      const empCode = (document.getElementById('edit-emp-code').value || '').trim() || empId;
-      const phone = (document.getElementById('edit-emp-phone').value || '').trim();
-      const jobTitle = (document.getElementById('edit-emp-job').value || '').trim();
-      const department = (document.getElementById('edit-emp-dept').value || '').trim();
-      const salary = parseFloat(document.getElementById('edit-emp-salary').value) || 0;
-      const workHours = (document.getElementById('edit-emp-hours').value || '').trim();
-
-      const confirmed = await askActionConfirmation({
-        type: 'edit',
-        title: isAr ? 'تأكيد تعديل بيانات الموظف' : 'Confirm Employee Edit',
-        message: isAr ? 'هل أنت متأكد من هذا التعديل؟ سيتم تحديث بيانات الموظف وحفظها.' : 'Are you sure you want to save these changes to the employee profile?',
-        meta: `${name} (${empCode}) — ${formatYer(salary, isAr)}`,
-        confirmText: 'نعم',
-        cancelText: 'إلغاء'
-      });
-      if (!confirmed) return;
-
-      const updatedEmp = {
-        ...state.hrEmployees[idx],
-        id: empCode,
-        empCode,
-        empNumber: empCode,
-        name,
-        fullName: name,
-        phone,
-        jobTitle,
-        department,
-        salary,
-        defaultSalary: salary,
-        workHours
-      };
-
-      state.hrEmployees[idx] = updatedEmp;
-      state.activeHrEmployeeId = empCode;
-      persistAppState();
-      if (typeof syncHrEmployeeToCloud === 'function') {
-        await syncHrEmployeeToCloud(updatedEmp);
-      }
-      renderActiveScreen();
-      openEmployeeDetailPage(empCode);
-      showToast(isAr ? `تم حفظ تعديلات الموظف: ${name}` : `Updated: ${name}`, '✅');
-    }
-
-    async function deleteEmployeeById(empId) {
-      const emp = state.hrEmployees.find((e) => e.id === empId || e.dbId === empId);
-      if (!emp) return;
-      const isAr = state.lang === 'ar';
-
-      const confirmed = await askActionConfirmation({
-        type: 'delete',
-        title: isAr ? 'تأكيد حذف الموظف' : 'Confirm Delete Employee',
-        message: isAr ? 'هل أنت متأكد من الحذف؟ لن يتم حذف الموظف إلا بعد تأكيدك.' : 'Are you sure you want to permanently delete this employee?',
-        meta: `${emp.name} (${emp.empCode || emp.id})`,
-        confirmText: 'نعم',
-        cancelText: 'إلغاء'
-      });
-      if (!confirmed) return;
-
-      state.hrEmployees = state.hrEmployees.filter((e) => e.id !== emp.id);
-      persistAppState();
-      if (typeof deleteHrEmployeeFromCloud === 'function') await deleteHrEmployeeFromCloud(emp);
-      closeEmployeeDetailPage();
-      renderActiveScreen();
-      showToast(isAr ? `تم حذف الموظف: ${emp.name}` : `Deleted: ${emp.name}`, '🗑️');
-    }
 // =========================================================
     // 10. الموارد البشرية (إضافة + صفحة تفاصيل مستقلة للتعديل والحذف)
     // =========================================================
+    function resolveHrSupabaseClient() {
+      if (typeof getAwsaErpSupabaseClient === 'function') {
+        const c = getAwsaErpSupabaseClient();
+        if (c && typeof c.from === 'function') return c;
+      }
+      if (typeof getPayrollSupabaseClient === 'function') {
+        const c = getPayrollSupabaseClient();
+        if (c && typeof c.from === 'function') return c;
+      }
+      if (typeof sb !== 'undefined' && sb && typeof sb.from === 'function') return sb;
+      if (typeof supabaseClient !== 'undefined' && supabaseClient && typeof supabaseClient.from === 'function') {
+        return supabaseClient;
+      }
+      if (typeof window !== 'undefined') {
+        if (window.sb && typeof window.sb.from === 'function') return window.sb;
+        if (window.supabaseClient && typeof window.supabaseClient.from === 'function') return window.supabaseClient;
+      }
+      return null;
+    }
+
+    function normalizeHrEmployeeRecord(emp) {
+      if (!emp || typeof emp !== 'object') return emp;
+      const empCode = String(emp.empCode || emp.emp_code || emp.empNumber || emp.id || '').trim();
+      const fullName = String(emp.fullName || emp.full_name || emp.name || empCode || '').trim();
+      const dbId = String(
+        emp.dbId ||
+        emp.db_id ||
+        (typeof ensureUuid === 'function' ? ensureUuid(`awsa-emp-${empCode || fullName}`) : emp.id || '')
+      ).trim();
+      const salaryVal = Number(emp.default_salary ?? emp.defaultSalary ?? emp.salary ?? 0) || 0;
+      const isActiveVal = emp.is_active !== false && emp.isActive !== false && emp.active !== false;
+
+      return {
+        ...emp,
+        id: empCode || emp.id || dbId,
+        dbId,
+        db_id: dbId,
+        empCode,
+        emp_code: empCode,
+        empNumber: empCode,
+        name: fullName,
+        fullName,
+        full_name: fullName,
+        phone: String(emp.phone || '').trim(),
+        jobTitle: String(emp.jobTitle || emp.job_title || '').trim(),
+        job_title: String(emp.jobTitle || emp.job_title || '').trim(),
+        department: String(emp.department || '').trim(),
+        workHours: String(emp.workHours || emp.work_hours || '8 ساعات').trim(),
+        work_hours: String(emp.workHours || emp.work_hours || '8 ساعات').trim(),
+        salary: salaryVal,
+        defaultSalary: salaryVal,
+        default_salary: salaryVal,
+        active: isActiveVal,
+        isActive: isActiveVal,
+        is_active: isActiveVal
+      };
+    }
+
+    async function syncHrEmployeeToCloud(emp) {
+      if (!emp || typeof emp !== 'object') return null;
+
+      const client = resolveHrSupabaseClient();
+      if (!client) {
+        console.warn('Supabase client not available in syncHrEmployeeToCloud');
+        return null;
+      }
+
+      const normalized = normalizeHrEmployeeRecord(emp);
+      const dbId = normalized.dbId;
+      const salaryVal = Number(normalized.default_salary ?? normalized.salary ?? 0) || 0;
+
+      const payload = {
+        id: dbId,
+        emp_code: normalized.emp_code || null,
+        full_name: normalized.full_name,
+        phone: normalized.phone || null,
+        job_title: normalized.job_title || null,
+        department: normalized.department || null,
+        work_hours: normalized.work_hours || '8 ساعات',
+        default_salary: salaryVal,
+        is_active: normalized.is_active !== false,
+        notes: emp.notes !== undefined && emp.notes !== null ? String(emp.notes) : null,
+        updated_at: new Date().toISOString()
+      };
+
+      const { data, error } = await client
+        .from('employees')
+        .upsert(payload, { onConflict: 'id' })
+        .select()
+        .single();
+
+      if (error) {
+        console.error('syncHrEmployeeToCloud error:', {
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+          code: error.code
+        });
+        throw error;
+      }
+
+      const savedSalary =
+        data?.default_salary !== undefined && data?.default_salary !== null
+          ? Number(data.default_salary)
+          : salaryVal;
+
+      return normalizeHrEmployeeRecord({
+        ...normalized,
+        id: data?.emp_code || normalized.emp_code || normalized.id,
+        dbId: data?.id || dbId,
+        db_id: data?.id || dbId,
+        empCode: data?.emp_code ?? normalized.emp_code,
+        emp_code: data?.emp_code ?? normalized.emp_code,
+        name: data?.full_name ?? normalized.full_name,
+        fullName: data?.full_name ?? normalized.full_name,
+        full_name: data?.full_name ?? normalized.full_name,
+        phone: data?.phone ?? '',
+        jobTitle: data?.job_title ?? '',
+        job_title: data?.job_title ?? '',
+        department: data?.department ?? '',
+        workHours: data?.work_hours ?? '8 ساعات',
+        work_hours: data?.work_hours ?? '8 ساعات',
+        salary: savedSalary,
+        defaultSalary: savedSalary,
+        default_salary: savedSalary,
+        active: data?.is_active !== false,
+        isActive: data?.is_active !== false,
+        is_active: data?.is_active !== false,
+        notes: data?.notes ?? null
+      });
+    }
+
+    async function deleteHrEmployeeFromCloud(emp) {
+      if (!emp || typeof emp !== 'object') return false;
+
+      const client = resolveHrSupabaseClient();
+      if (!client) return false;
+
+      const targetId = String(emp.dbId || emp.db_id || '').trim();
+      if (targetId) {
+        const { error } = await client
+          .from('employees')
+          .delete()
+          .eq('id', targetId);
+
+        if (error) {
+          console.error('deleteHrEmployeeFromCloud error:', error);
+          throw error;
+        }
+        return true;
+      }
+
+      const empCode = String(emp.empCode || emp.emp_code || emp.id || '').trim();
+      if (!empCode) return false;
+
+      const { error } = await client
+        .from('employees')
+        .delete()
+        .eq('emp_code', empCode);
+
+      if (error) {
+        console.error('deleteHrEmployeeFromCloud by emp_code error:', error);
+        throw error;
+      }
+      return true;
+    }
+
+    function findHrEmployeeRecord(empId) {
+      const list = Array.isArray(state.hrEmployees) ? state.hrEmployees : [];
+      const target = String(empId || state.activeHrEmployeeId || '').trim();
+      if (!target) return { emp: null, index: -1 };
+
+      const index = list.findIndex((e) => {
+        if (!e || typeof e !== 'object') return false;
+        return (
+          String(e.id || '') === target ||
+          String(e.dbId || '') === target ||
+          String(e.db_id || '') === target ||
+          String(e.empCode || '') === target ||
+          String(e.emp_code || '') === target
+        );
+      });
+
+      return { emp: index > -1 ? list[index] : null, index };
+    }
+
     function openAddEmployeeModal() {
       const isAr = state.lang === 'ar';
       const nextNum = 'AW-' + String(Math.floor(200 + Math.random() * 799));
@@ -9929,7 +10187,7 @@ async function submitNewCategory(event) {
 
           <div class="flex justify-end gap-2.5 pt-2">
             <button type="button" onclick="closeAddEmployeeModal()" class="px-4 py-3 rounded-2xl jarir-subtle font-extrabold text-xs sm:text-sm">${isAr ? 'إلغاء' : 'Cancel'}</button>
-            <button type="submit" class="jarir-primary-btn px-6 py-3 rounded-2xl text-xs sm:text-sm font-black">${isAr ? 'حفظ الموظف' : 'Save Employee'}</button>
+            <button type="submit" id="hr-add-emp-submit-btn" class="jarir-primary-btn px-6 py-3 rounded-2xl text-xs sm:text-sm font-black">${isAr ? 'حفظ الموظف' : 'Save Employee'}</button>
           </div>
         </form>
       `;
@@ -9945,55 +10203,111 @@ async function submitNewCategory(event) {
 
     async function submitNewEmployee(event) {
       event.preventDefault();
-      const isAr = state.lang === 'ar';
-      const empCode = (document.getElementById('emp-id').value || '').trim();
-      const name = (document.getElementById('emp-name').value || '').trim();
-      const phone = (document.getElementById('emp-phone').value || '').trim();
-      const jobTitle = (document.getElementById('emp-job').value || '').trim();
-      const department = (document.getElementById('emp-dept').value || '').trim() || 'عام';
-      const salary = parseFloat(document.getElementById('emp-salary').value) || 0;
-      const workHours = (document.getElementById('emp-hours').value || '').trim() || '8 ساعات';
+      const form = event.target;
+      const submitBtn = form ? form.querySelector('button[type="submit"]') : null;
+      if (submitBtn) submitBtn.disabled = true;
 
-      const newEmp = {
+      const isAr = state.lang === 'ar';
+      const empCode = (document.getElementById('emp-id')?.value || '').trim();
+      const name = (document.getElementById('emp-name')?.value || '').trim();
+      const phone = (document.getElementById('emp-phone')?.value || '').trim();
+      const jobTitle = (document.getElementById('emp-job')?.value || '').trim();
+      const department = (document.getElementById('emp-dept')?.value || '').trim() || 'عام';
+      const salary = parseFloat(document.getElementById('emp-salary')?.value) || 0;
+      const workHours = (document.getElementById('emp-hours')?.value || '').trim() || '8 ساعات';
+
+      if (!empCode || !name) {
+        if (submitBtn) submitBtn.disabled = false;
+        return;
+      }
+
+      const dbId = typeof ensureUuid === 'function'
+        ? ensureUuid(`awsa-emp-${empCode}-${Date.now()}`)
+        : `${empCode}-${Date.now()}`;
+
+      const newEmp = normalizeHrEmployeeRecord({
         id: empCode,
-        dbId: ensureUuid(`awsa-emp-${empCode}-${Date.now()}`),
+        dbId,
+        db_id: dbId,
         empCode,
+        emp_code: empCode,
         empNumber: empCode,
         name,
         fullName: name,
+        full_name: name,
         phone,
         jobTitle,
+        job_title: jobTitle,
         department,
         salary,
         defaultSalary: salary,
+        default_salary: salary,
         workHours,
+        work_hours: workHours,
         active: true,
-        isActive: true
-      };
+        isActive: true,
+        is_active: true
+      });
 
-      if (!Array.isArray(state.hrEmployees)) state.hrEmployees = [];
-      state.hrEmployees.unshift(newEmp);
-      persistAppState();
-      if (typeof syncHrEmployeeToCloud === 'function') {
-        await syncHrEmployeeToCloud(newEmp);
+      try {
+        if (!Array.isArray(state.hrEmployees)) state.hrEmployees = [];
+        const existingIdx = state.hrEmployees.findIndex(
+          (e) => e && (String(e.id) === empCode || String(e.dbId) === dbId)
+        );
+        if (existingIdx > -1) {
+          state.hrEmployees[existingIdx] = { ...state.hrEmployees[existingIdx], ...newEmp };
+        } else {
+          state.hrEmployees.unshift(newEmp);
+        }
+
+        if (typeof persistAppState === 'function') {
+          persistAppState();
+        }
+
+        const synced = await syncHrEmployeeToCloud(newEmp);
+        if (synced && typeof synced === 'object') {
+          const idxAfterSync = state.hrEmployees.findIndex(
+            (e) => e && (String(e.id) === empCode || String(e.dbId) === dbId || String(e.dbId) === String(synced.dbId))
+          );
+          if (idxAfterSync > -1) {
+            state.hrEmployees[idxAfterSync] = { ...state.hrEmployees[idxAfterSync], ...synced };
+          }
+          if (typeof persistAppState === 'function') {
+            persistAppState();
+          }
+        }
+
+        closeAddEmployeeModal();
+        if (typeof renderActiveScreen === 'function') {
+          renderActiveScreen();
+        }
+        if (typeof showToast === 'function') {
+          showToast(isAr ? `تمت إضافة الموظف: ${name}` : `Added employee: ${name}`, '✅');
+        }
+      } catch (err) {
+        console.error('Submit new employee error:', err);
+        if (typeof showToast === 'function') {
+          showToast(isAr ? 'تعذر حفظ الموظف في قاعدة البيانات' : 'Failed to save employee to cloud', '⚠️');
+        }
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
-      closeAddEmployeeModal();
-      renderActiveScreen();
-      showToast(isAr ? `تمت إضافة الموظف: ${name}` : `Added employee: ${name}`, '✅');
     }
 
     function openEmployeeDetailPage(empId) {
-      const emp = state.hrEmployees.find((e) => e.id === empId || e.dbId === empId);
+      const { emp } = findHrEmployeeRecord(empId);
       if (!emp) return;
-      state.activeHrEmployeeId = emp.id;
+      state.activeHrEmployeeId = emp.id || emp.empCode || emp.dbId;
       const isAr = state.lang === 'ar';
-      const safeId = escapeHtmlAttr(emp.id);
+      const lookupId = emp.id || emp.empCode || emp.dbId;
+      const safeId = escapeHtmlAttr(lookupId);
+      const displayCode = emp.empCode || emp.emp_code || emp.id || '';
 
       document.getElementById('hr-employee-detail-content').innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-theme">
           <div>
             <span class="text-xs font-extrabold jarir-accent-text uppercase">EMPLOYEE PROFILE & MANAGEMENT</span>
-            <h2 class="text-xl sm:text-2xl font-black">${escapeHtmlAttr(emp.name)} <span class="text-xs font-mono text-muted">(${safeId})</span></h2>
+            <h2 class="text-xl sm:text-2xl font-black">${escapeHtmlAttr(emp.name || emp.fullName || '')} <span class="text-xs font-mono text-muted">(${escapeHtmlAttr(displayCode)})</span></h2>
           </div>
           <div class="flex items-center gap-2">
             <button type="button" onclick="deleteEmployeeById('${safeId}')" class="px-4 py-2.5 rounded-2xl bg-red-600 text-white font-black text-xs sm:text-sm hover:bg-red-700 transition">
@@ -10009,11 +10323,11 @@ async function submitNewCategory(event) {
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label class="block text-xs font-extrabold mb-1">${isAr ? 'الاسم الثلاثي *' : 'Full Name *'}</label>
-              <input id="edit-emp-name" type="text" required value="${escapeHtmlAttr(emp.name)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
+              <input id="edit-emp-name" type="text" required value="${escapeHtmlAttr(emp.name || emp.fullName || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
             </div>
             <div>
               <label class="block text-xs font-extrabold mb-1">${isAr ? 'الرقم الوظيفي *' : 'Employee ID *'}</label>
-              <input id="edit-emp-code" type="text" required value="${escapeHtmlAttr(emp.empCode || emp.id)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-mono font-bold text-xs sm:text-sm focus:outline-none" />
+              <input id="edit-emp-code" type="text" required value="${escapeHtmlAttr(displayCode)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-mono font-bold text-xs sm:text-sm focus:outline-none" />
             </div>
           </div>
 
@@ -10024,7 +10338,7 @@ async function submitNewCategory(event) {
             </div>
             <div>
               <label class="block text-xs font-extrabold mb-1">${isAr ? 'المسمى الوظيفي *' : 'Job Title *'}</label>
-              <input id="edit-emp-job" type="text" required value="${escapeHtmlAttr(emp.jobTitle || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
+              <input id="edit-emp-job" type="text" required value="${escapeHtmlAttr(emp.jobTitle || emp.job_title || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
             </div>
           </div>
 
@@ -10035,11 +10349,11 @@ async function submitNewCategory(event) {
             </div>
             <div>
               <label class="block text-xs font-extrabold mb-1">${isAr ? 'الراتب (ريال يمني) *' : 'Salary (YER) *'}</label>
-              <input id="edit-emp-salary" type="number" min="0" required value="${escapeHtmlAttr(emp.salary || 0)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-black text-xs sm:text-sm focus:outline-none" />
+              <input id="edit-emp-salary" type="number" min="0" required value="${escapeHtmlAttr(emp.default_salary ?? emp.salary ?? emp.defaultSalary ?? 0)}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-black text-xs sm:text-sm focus:outline-none" />
             </div>
             <div>
               <label class="block text-xs font-extrabold mb-1">${isAr ? 'ساعات الدوام' : 'Work Hours'}</label>
-              <input id="edit-emp-hours" type="text" value="${escapeHtmlAttr(emp.workHours || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
+              <input id="edit-emp-hours" type="text" value="${escapeHtmlAttr(emp.workHours || emp.work_hours || '')}" class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none" />
             </div>
           </div>
 
@@ -10063,17 +10377,24 @@ async function submitNewCategory(event) {
 
     async function saveEmployeeDetailEdits(event, empId) {
       event.preventDefault();
-      const idx = state.hrEmployees.findIndex((e) => e.id === empId);
-      if (idx === -1) return;
-      const isAr = state.lang === 'ar';
+      const form = event.target;
+      const submitBtn = form ? form.querySelector('button[type="submit"]') : null;
 
-      const name = (document.getElementById('edit-emp-name').value || '').trim();
-      const empCode = (document.getElementById('edit-emp-code').value || '').trim() || empId;
-      const phone = (document.getElementById('edit-emp-phone').value || '').trim();
-      const jobTitle = (document.getElementById('edit-emp-job').value || '').trim();
-      const department = (document.getElementById('edit-emp-dept').value || '').trim();
-      const salary = parseFloat(document.getElementById('edit-emp-salary').value) || 0;
-      const workHours = (document.getElementById('edit-emp-hours').value || '').trim();
+      const { emp: currentEmp, index: idx } = findHrEmployeeRecord(empId);
+      if (!currentEmp || idx === -1) return;
+
+      const isAr = state.lang === 'ar';
+      const fallbackCode = currentEmp.empCode || currentEmp.emp_code || currentEmp.id || empId;
+
+      const name = (document.getElementById('edit-emp-name')?.value || '').trim();
+      const empCode = (document.getElementById('edit-emp-code')?.value || '').trim() || fallbackCode;
+      const phone = (document.getElementById('edit-emp-phone')?.value || '').trim();
+      const jobTitle = (document.getElementById('edit-emp-job')?.value || '').trim();
+      const department = (document.getElementById('edit-emp-dept')?.value || '').trim();
+      const salary = parseFloat(document.getElementById('edit-emp-salary')?.value) || 0;
+      const workHours = (document.getElementById('edit-emp-hours')?.value || '').trim();
+
+      if (!name) return;
 
       const confirmed = await askActionConfirmation({
         type: 'edit',
@@ -10085,34 +10406,69 @@ async function submitNewCategory(event) {
       });
       if (!confirmed) return;
 
-      const updatedEmp = {
-        ...state.hrEmployees[idx],
+      if (submitBtn) submitBtn.disabled = true;
+
+      const preservedDbId = currentEmp.dbId || currentEmp.db_id || (
+        typeof ensureUuid === 'function' ? ensureUuid(`awsa-emp-${empCode}`) : empCode
+      );
+
+      const updatedEmp = normalizeHrEmployeeRecord({
+        ...currentEmp,
         id: empCode,
+        dbId: preservedDbId,
+        db_id: preservedDbId,
         empCode,
+        emp_code: empCode,
         empNumber: empCode,
         name,
         fullName: name,
+        full_name: name,
         phone,
         jobTitle,
+        job_title: jobTitle,
         department,
         salary,
         defaultSalary: salary,
-        workHours
-      };
+        default_salary: salary,
+        workHours,
+        work_hours: workHours
+      });
 
-      state.hrEmployees[idx] = updatedEmp;
-      state.activeHrEmployeeId = empCode;
-      persistAppState();
-      if (typeof syncHrEmployeeToCloud === 'function') {
-        await syncHrEmployeeToCloud(updatedEmp);
+      try {
+        state.hrEmployees[idx] = updatedEmp;
+        state.activeHrEmployeeId = empCode;
+
+        if (typeof persistAppState === 'function') {
+          persistAppState();
+        }
+
+        const synced = await syncHrEmployeeToCloud(updatedEmp);
+        if (synced && typeof synced === 'object') {
+          state.hrEmployees[idx] = { ...state.hrEmployees[idx], ...synced };
+          if (typeof persistAppState === 'function') {
+            persistAppState();
+          }
+        }
+
+        if (typeof renderActiveScreen === 'function') {
+          renderActiveScreen();
+        }
+        openEmployeeDetailPage(empCode);
+        if (typeof showToast === 'function') {
+          showToast(isAr ? `تم حفظ تعديلات الموظف: ${name}` : `Updated: ${name}`, '✅');
+        }
+      } catch (err) {
+        console.error('Save employee edits error:', err);
+        if (typeof showToast === 'function') {
+          showToast(isAr ? 'تعذر حفظ تعديلات الموظف في قاعدة البيانات' : 'Failed to save changes to cloud', '⚠️');
+        }
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
-      renderActiveScreen();
-      openEmployeeDetailPage(empCode);
-      showToast(isAr ? `تم حفظ تعديلات الموظف: ${name}` : `Updated: ${name}`, '✅');
     }
 
     async function deleteEmployeeById(empId) {
-      const emp = state.hrEmployees.find((e) => e.id === empId || e.dbId === empId);
+      const { emp } = findHrEmployeeRecord(empId);
       if (!emp) return;
       const isAr = state.lang === 'ar';
 
@@ -10120,23 +10476,38 @@ async function submitNewCategory(event) {
         type: 'delete',
         title: isAr ? 'تأكيد حذف الموظف' : 'Confirm Delete Employee',
         message: isAr ? 'هل أنت متأكد من الحذف؟ لن يتم حذف الموظف إلا بعد تأكيدك.' : 'Are you sure you want to permanently delete this employee?',
-        meta: `${emp.name} (${emp.empCode || emp.id})`,
+        meta: `${emp.name || emp.fullName || ''} (${emp.empCode || emp.id || ''})`,
         confirmText: 'نعم',
         cancelText: 'إلغاء'
       });
       if (!confirmed) return;
 
-      state.hrEmployees = state.hrEmployees.filter((e) => e.id !== emp.id);
-      persistAppState();
-      if (typeof deleteHrEmployeeFromCloud === 'function') {
+      try {
         await deleteHrEmployeeFromCloud(emp);
-      }
-      closeEmployeeDetailPage();
-      renderActiveScreen();
-      showToast(isAr ? `تم حذف الموظف: ${emp.name}` : `Deleted: ${emp.name}`, '🗑️');
-    }
 
-    // =========================================================
+        state.hrEmployees = (state.hrEmployees || []).filter(
+          (e) => e && e !== emp && String(e.id) !== String(emp.id) && (!emp.dbId || String(e.dbId) !== String(emp.dbId))
+        );
+
+        if (typeof persistAppState === 'function') {
+          persistAppState();
+        }
+
+        closeEmployeeDetailPage();
+        if (typeof renderActiveScreen === 'function') {
+          renderActiveScreen();
+        }
+        if (typeof showToast === 'function') {
+          showToast(isAr ? `تم حذف الموظف: ${emp.name || emp.fullName || ''}` : `Deleted: ${emp.name || emp.fullName || ''}`, '🗑️');
+        }
+      } catch (err) {
+        console.error('Delete employee error:', err);
+        if (typeof showToast === 'function') {
+          showToast(isAr ? 'تعذر حذف الموظف من قاعدة البيانات' : 'Failed to delete employee from cloud', '⚠️');
+        }
+      }
+    }
+        // =========================================================
     // 10B. مسيرات الرواتب والمصروفات المالية للموظفين (تبويبات + مزامنة)
     // =========================================================
     state.payrollMonth = state.payrollMonth || new Date().toISOString().slice(0, 7);
@@ -14120,7 +14491,7 @@ function printLogisticsWaybill(orderId) {
         '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:#94a3b8;">عمولات غير مسواة</div><div style="font-size:22px;font-weight:900;color:#D4AF37;margin-top:4px;">' + unsettledSum.toLocaleString() + ' <span style="font-size:12px;">ر.ي</span></div></div>' +
       '</div>';
 
-const tabsHtml = '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+      const tabsHtml = '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
         '<button type="button" data-log-tab="shipments" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + shipBtnClass + '" style="' + btnStyle + '">📦 الطلبات والبوالص (' + orders.length + ')</button>' +
         '<button type="button" data-log-tab="couriers" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + courBtnClass + '" style="' + btnStyle + '">🛵 المناديب والعمولات (' + couriers.length + ')</button>' +
         '<button type="button" data-log-tab="settings" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + setBtnClass + '" style="' + btnStyle + '">⚙️ إعدادات الشحن والتوصيل</button>' +
@@ -14133,13 +14504,6 @@ const tabsHtml = '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
         tabContentHtml +
       '</div>';
     }
-    </script>
-    <script>
-      if ('serviceWorker' in navigator) {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('./sw.js').catch(() => {});
-        });
-      }
     </script>
 </body>
 </html>
