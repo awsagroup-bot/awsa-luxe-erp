@@ -3,7 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#D4AF37" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="AWSA ERP" />
   <title>AWSA LUXE ERP | مجموعة أوصا التجارية</title>
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="./icons/icon-512.png" />
+  <link rel="apple-touch-icon" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="manifest" href="./manifest.json" />
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Supabase JS SDK -->
@@ -14,7 +23,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@500;600;700;800;900&family=Inter:wght@500;600;700;800&display=swap" rel="stylesheet" />
   <style>
-    :root {
+      :root {
       --bg-page: #0B0B0D;
       --bg-surface: #141417;
       --bg-subtle: #1D1D22;
@@ -1603,7 +1612,7 @@ async function syncStoreAndInvoiceToCloud() {
       }
       return true;
     }
-    
+
     async function deductStockOnceForOrder(orderObj) {
       if (!orderObj || orderObj.__stockDeducted) return;
       const statusNorm = typeof normalizeOrderStatus === 'function' ? normalizeOrderStatus(orderObj.status) : orderObj.status;
