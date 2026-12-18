@@ -2550,20 +2550,36 @@ const MODULES_LIST = [
       return names;
     }
 
-    function isPosSaleOrder(o) {
-      if (!o || o.status === 'cancelled') return false;
-      const idStr = String(o.id || '');
-      const srcStr = String(o.source || '').toLowerCase();
+function isPosSaleOrder(o) {
+      if (!o) return false;
+      const statusStr = String(o.status || '').trim().toLowerCase();
+      if (statusStr === 'cancelled' || statusStr === 'canceled') return false;
+
+      const idStr = String(o.id || '').trim().toUpperCase();
+      const srcStr = String(o.source || '').trim().toLowerCase();
       const shipStr = String(o.shippingMethod || o.shipping_method || '').toLowerCase();
       const notesStr = String(o.notes || '').toLowerCase();
+      const invType = String(o.invoiceType || o.invoice_type || '').trim().toLowerCase();
+
+      const isReturn = Boolean(
+        o.isReturn === true ||
+        o.is_return === true ||
+        invType === 'return' ||
+        statusStr === 'returned' ||
+        idStr.startsWith('RET-')
+      );
+
       return (
         srcStr === 'pos' ||
         srcStr === 'cashier' ||
         idStr.startsWith('INV-') ||
+        isReturn ||
         shipStr.includes('كاشير') ||
         shipStr.includes('pos') ||
+        shipStr.includes('مرتجع') ||
         notesStr.includes('كاشير') ||
-        notesStr.includes('pos')
+        notesStr.includes('pos') ||
+        notesStr.includes('مرتجع')
       );
     }
 
@@ -2706,7 +2722,7 @@ async function syncMarketerToCloud(marketerObj) {
       return { ok: true, id: rowId, data };
     }
 
-    async function deleteMarketerFromCloud(marketerObj) {
+async function deleteMarketerFromCloud(marketerObj) {
       const client = typeof resolveAwsaSupabaseClient === 'function'
         ? resolveAwsaSupabaseClient()
         : (typeof getSupabaseClientInstance === 'function' ? getSupabaseClientInstance() : null);
@@ -2716,19 +2732,49 @@ async function syncMarketerToCloud(marketerObj) {
       if (!client || !marketerObj) return { ok: false, error: 'Supabase client unavailable' };
 
       const cleanName = String(marketerObj.name || '').trim();
-      const rowId = normalizeMarketerUuid(marketerObj.id, cleanName);
+      const rawId = String(marketerObj.id || '').trim();
+      const normalizedId = normalizeMarketerUuid(rawId, cleanName);
+      const idsToDelete = [...new Set([rawId, normalizedId].filter(Boolean))];
 
-      let res = await client.from('pos_marketers').delete().eq('id', rowId);
-      if (res.error && cleanName) {
-        res = await client.from('pos_marketers').delete().ilike('name', cleanName);
+      let lastError = null;
+      let deletedAny = false;
+
+      for (const idVal of idsToDelete) {
+        const { data, error } = await client
+          .from('pos_marketers')
+          .delete()
+          .eq('id', idVal)
+          .select('id');
+
+        if (error) {
+          lastError = error;
+        } else if (Array.isArray(data) && data.length > 0) {
+          deletedAny = true;
+        }
       }
-      if (res.error) {
-        console.warn('deleteMarketerFromCloud error:', res.error);
-        const errMsg = res.error.message || String(res.error);
+
+      if (cleanName) {
+        const { data, error } = await client
+          .from('pos_marketers')
+          .delete()
+          .ilike('name', cleanName)
+          .select('id');
+
+        if (error) {
+          lastError = error;
+        } else if (Array.isArray(data) && data.length > 0) {
+          deletedAny = true;
+        }
+      }
+
+      if (lastError && !deletedAny) {
+        console.warn('deleteMarketerFromCloud error:', lastError);
+        const errMsg = lastError.message || String(lastError);
         window.__awsaLastMarketerSyncStatus = { ok: false, error: errMsg };
         if (typeof showToast === 'function') showToast(isAr ? `خطأ حذف Supabase: ${errMsg}` : errMsg, '⚠️');
         return { ok: false, error: errMsg };
       }
+
       window.__awsaLastMarketerSyncStatus = { ok: true, message: `تم حذف (${cleanName}) من Supabase` };
       return { ok: true };
     }
@@ -2830,6 +2876,8 @@ async function loadMarketersFromCloud() {
       const client = resolveAwsaSupabaseClient();
       if (!client) return;
 
+      const normKey = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
       try {
         const [{ data: mData, error: mErr }, { data: pData, error: pErr }] = await Promise.all([
           client.from('pos_marketers').select('*').order('created_at', { ascending: true }),
@@ -2837,21 +2885,51 @@ async function loadMarketersFromCloud() {
         ]);
 
         if (!mErr && Array.isArray(mData)) {
-          const cloudMarketers = mData
-            .filter((r) => r && r.active !== false)
-            .map((r) => ({
+          const cloudMap = new Map();
+          const inactiveKeys = new Set();
+
+          mData.forEach((r) => {
+            if (!r) return;
+            const cleanName = String(r.name || '').trim();
+            if (!cleanName) return;
+            const key = normKey(cleanName);
+
+            if (r.active === false) {
+              inactiveKeys.add(key);
+              cloudMap.delete(key);
+              return;
+            }
+
+            const entry = {
               id: r.id,
-              name: r.name,
+              name: cleanName,
               phone: r.phone || '',
               commissionRate: Number(r.commission_rate) || 0,
               hasPosAccount: Boolean(r.has_pos_account),
-              active: r.active !== false
-            }));
+              active: true
+            };
 
-          const cloudKeys = new Set(cloudMarketers.map((x) => String(x.name || '').trim().toLowerCase()));
-          const localOnly = (state.posMarketers || []).filter(
-            (x) => !cloudKeys.has(String(x.name || '').trim().toLowerCase())
-          );
+            const prev = cloudMap.get(key);
+            if (!prev) {
+              cloudMap.set(key, entry);
+            } else {
+              cloudMap.set(key, {
+                ...prev,
+                ...entry,
+                phone: entry.phone || prev.phone || '',
+                hasPosAccount: Boolean(entry.hasPosAccount || prev.hasPosAccount)
+              });
+            }
+          });
+
+          const cloudMarketers = Array.from(cloudMap.values());
+          const cloudKeys = new Set(cloudMarketers.map((x) => normKey(x.name)));
+          const localOnly = (state.posMarketers || []).filter((x) => {
+            if (!x || x.active === false) return false;
+            const k = normKey(x.name);
+            return k && !cloudKeys.has(k) && !inactiveKeys.has(k);
+          });
+
           state.posMarketers = [...cloudMarketers, ...localOnly];
         }
 
@@ -2860,24 +2938,30 @@ async function loadMarketersFromCloud() {
             ? normalizeMarketerPayoutStatus(st)
             : (String(st || '').trim().toLowerCase() || 'pending'));
 
-          const cloudPayouts = pData.map((p) => ({
-            id: p.id,
-            marketerName: p.marketer_name,
-            amount: Number(p.amount) || 0,
-            status: normStatus(p.status),
-            approvedBy: p.approved_by || null,
-            approvedAt: p.approved_at || null,
-            note: p.note || '',
-            date: p.payout_date || (p.created_at ? String(p.created_at).slice(0, 10) : '')
-          }));
-          const cloudIds = new Set(cloudPayouts.map((x) => String(x.id)));
+          const payoutMap = new Map();
+          pData.forEach((p) => {
+            if (!p || !p.id) return;
+            payoutMap.set(String(p.id), {
+              id: p.id,
+              marketerName: p.marketer_name,
+              amount: Number(p.amount) || 0,
+              status: normStatus(p.status),
+              approvedBy: p.approved_by || null,
+              approvedAt: p.approved_at || null,
+              note: p.note || '',
+              date: p.payout_date || (p.created_at ? String(p.created_at).slice(0, 10) : '')
+            });
+          });
+
+          const cloudIds = new Set(payoutMap.keys());
           const localPayoutsOnly = (state.marketerPayouts || [])
-            .filter((x) => !cloudIds.has(String(x.id)))
+            .filter((x) => x && x.id && !cloudIds.has(String(x.id)))
             .map((x) => ({
               ...x,
               status: normStatus(x.status)
             }));
-          state.marketerPayouts = [...cloudPayouts, ...localPayoutsOnly];
+
+          state.marketerPayouts = [...Array.from(payoutMap.values()), ...localPayoutsOnly];
         }
 
         saveMarketersLocalSnapshot();
@@ -2899,16 +2983,22 @@ function getPosMarketersList() {
       const saved = Array.isArray(state.posMarketers) ? state.posMarketers : [];
       const users = Array.isArray(state.users) ? state.users : [];
       const map = new Map();
+      const normKey = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const parseRate = (val, fallback = 0) => {
+        if (val === undefined || val === null || val === '') return fallback;
+        const n = Number(String(val).replace(/[^\d.-]/g, ''));
+        return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : fallback;
+      };
 
       users.forEach((u) => {
         if (!u || u.active === false || u.isActive === false) return;
-        const rate = Number(u.marketerCommissionRate ?? u.commissionRate ?? u.commission_rate ?? 0) || 0;
         const isExplicitMarketer = Boolean(u.isMarketer === true || u.hasCommission === true);
         if (!isExplicitMarketer) return;
 
+        const rate = parseRate(u.marketerCommissionRate ?? u.commissionRate ?? u.commission_rate, 0);
         const displayName = String(u.nickname || u.name || u.fullName || '').trim();
         if (!displayName) return;
-        const key = displayName.toLowerCase();
+        const key = normKey(displayName);
         map.set(key, {
           id: u.id,
           name: displayName,
@@ -2923,85 +3013,103 @@ function getPosMarketersList() {
         if (!m || !m.name) return;
         const cleanName = String(m.name).trim();
         if (!cleanName) return;
-        const key = cleanName.toLowerCase();
+        const key = normKey(cleanName);
         const existing = map.get(key);
+        const isActive = m.active !== false;
+
+        if (!isActive) {
+          map.delete(key);
+          return;
+        }
+
         const savedHasPos = Boolean(
           m.hasPosAccount === true ||
           m.has_pos_account === true ||
           (existing && existing.hasPosAccount)
         );
+        const hasExplicitSavedRate = m.commissionRate != null || m.commission_rate != null;
+        const resolvedRate = hasExplicitSavedRate
+          ? parseRate(m.commissionRate ?? m.commission_rate, existing ? existing.commissionRate : 0)
+          : (existing ? existing.commissionRate : 0);
+
         map.set(key, {
-          id: m.id || (existing && existing.id) || normalizeMarketerUuid('', cleanName),
+          id: (existing && existing.id) || m.id || normalizeMarketerUuid('', cleanName),
           name: cleanName,
           phone: m.phone || (existing && existing.phone) || '',
-          commissionRate: m.commissionRate != null
-            ? (Number(m.commissionRate) || 0)
-            : (m.commission_rate != null ? (Number(m.commission_rate) || 0) : (existing ? existing.commissionRate : 0)),
+          commissionRate: resolvedRate,
           hasPosAccount: savedHasPos,
-          active: m.active !== false
+          active: true
         });
       });
 
       return Array.from(map.values()).filter((m) => m.active !== false);
     }
-
-async function addOrUpdatePosMarketer(name, commissionRate, phone = '', previousName = '') {
+        async function addOrUpdatePosMarketer(name, commissionRate, phone = '', previousName = '', hasPosAccount = null) {
       ensureMarketersStoreState();
       const isAr = typeof state !== 'undefined' ? state.lang === 'ar' : true;
       const cleanName = String(name || '').trim();
       const rate = Math.max(0, Math.min(100, Number(commissionRate) || 0));
       if (!cleanName) return null;
 
-      const lookupName = String(previousName || cleanName).trim().toLowerCase();
-      const duplicateIdx = state.posMarketers.findIndex(
-        (m) => String(m.name || '').trim().toLowerCase() === cleanName.toLowerCase()
-      );
-      const prevIdx = state.posMarketers.findIndex(
-        (m) => String(m.name || '').trim().toLowerCase() === lookupName
-      );
+      const normNew = cleanName.toLowerCase().replace(/\s+/g, ' ');
+      const normPrev = String(previousName || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
-      let targetRecord;
-      if (prevIdx >= 0) {
-        const existing = state.posMarketers[prevIdx];
-        targetRecord = {
-          ...existing,
-          id: normalizeMarketerUuid(existing.id, cleanName),
-          name: cleanName,
-          phone: phone != null ? String(phone).trim() : (existing.phone || ''),
-          commissionRate: rate,
-          active: true
-        };
-        state.posMarketers[prevIdx] = targetRecord;
+      const matching = state.posMarketers.filter((m) => {
+        const k = String(m?.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        return k === normNew || (normPrev && k === normPrev);
+      });
 
-        if (duplicateIdx >= 0 && duplicateIdx !== prevIdx) {
-          const dup = state.posMarketers[duplicateIdx];
-          state.posMarketers.splice(duplicateIdx, 1);
-          await deleteMarketerFromCloud(dup);
-        }
-      } else if (duplicateIdx >= 0) {
-        const existing = state.posMarketers[duplicateIdx];
-        targetRecord = {
-          ...existing,
-          id: normalizeMarketerUuid(existing.id, cleanName),
-          name: cleanName,
-          phone: phone != null ? String(phone).trim() : (existing.phone || ''),
-          commissionRate: rate,
-          active: true
-        };
-        state.posMarketers[duplicateIdx] = targetRecord;
-      } else {
-        targetRecord = {
-          id: normalizeMarketerUuid('', cleanName + '-' + Date.now()),
-          name: cleanName,
-          phone: String(phone || '').trim(),
-          commissionRate: rate,
-          hasPosAccount: false,
-          active: true
-        };
-        state.posMarketers.push(targetRecord);
+      const primaryExisting = matching[0] || null;
+      const targetId = primaryExisting
+        ? normalizeMarketerUuid(primaryExisting.id, cleanName)
+        : normalizeMarketerUuid('', cleanName);
+
+      const resolvedHasPos = hasPosAccount !== null
+        ? Boolean(hasPosAccount)
+        : Boolean(primaryExisting?.hasPosAccount ?? primaryExisting?.has_pos_account ?? false);
+
+      const targetRecord = {
+        ...(primaryExisting || {}),
+        id: targetId,
+        name: cleanName,
+        phone: phone != null ? String(phone).trim() : (primaryExisting?.phone || ''),
+        commissionRate: rate,
+        commission_rate: rate,
+        hasPosAccount: resolvedHasPos,
+        has_pos_account: resolvedHasPos,
+        active: true,
+        updatedAt: new Date().toISOString()
+      };
+
+      const duplicatesToDelete = matching.slice(1);
+
+      state.posMarketers = [
+        ...state.posMarketers.filter((m) => {
+          const k = String(m?.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          return k !== normNew && (!normPrev || k !== normPrev);
+        }),
+        targetRecord
+      ];
+
+      if (Array.isArray(state.users)) {
+        state.users.forEach((u) => {
+          if (!u) return;
+          const uKey = String(u.nickname || u.name || u.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          if (uKey === normNew || (normPrev && uKey === normPrev)) {
+            u.marketerCommissionRate = rate;
+            u.commissionRate = rate;
+            u.commission_rate = rate;
+          }
+        });
       }
 
-      if (previousName && previousName.trim().toLowerCase() !== cleanName.toLowerCase()) {
+      for (const dup of duplicatesToDelete) {
+        if (typeof deleteMarketerFromCloud === 'function') {
+          try { await deleteMarketerFromCloud(dup); } catch (_) {}
+        }
+      }
+
+      if (normPrev && normPrev !== normNew && typeof syncMarketerNameToExistingOrders === 'function') {
         await syncMarketerNameToExistingOrders(previousName, cleanName, rate);
       }
 
@@ -3032,12 +3140,13 @@ function openEditMarketerPrompt(marketerName) {
         ? escapeHtmlAttr(String(v ?? ''))
         : String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
 
+      const normKey = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
       const found = state.posMarketers.find(
-        (m) => String(m.name || '').trim().toLowerCase() === cleanName.toLowerCase()
+        (m) => normKey(m.name) === normKey(cleanName)
       );
       const currentRate = found ? Number(found.commissionRate) || 0 : 0;
       const currentPhone = found ? String(found.phone || '') : '';
-      const currentHasPos = found ? Boolean(found.hasPosAccount) : false;
+      const currentHasPos = found ? Boolean(found.hasPosAccount ?? found.has_pos_account) : false;
 
       const existing = document.getElementById('awsa-marketer-edit-modal');
       if (existing) existing.remove();
@@ -3131,22 +3240,7 @@ function openEditMarketerPrompt(marketerName) {
         const parsedRate = Number(String(nextRateRaw ?? currentRate).replace(/[^\d.]/g, ''));
         const safeRate = Number.isFinite(parsedRate) ? Math.max(0, Math.min(100, parsedRate)) : currentRate;
 
-        const saved = await addOrUpdatePosMarketer(nextName, safeRate, nextPhoneRaw, cleanName);
-
-        if (Array.isArray(state.posMarketers)) {
-          const idx = state.posMarketers.findIndex(
-            (m) => String(m?.name || '').trim().toLowerCase() === nextName.toLowerCase()
-          );
-          if (idx >= 0) {
-            state.posMarketers[idx] = { ...state.posMarketers[idx], hasPosAccount: nextHasPos };
-            if (typeof syncMarketerToCloud === 'function') {
-              await syncMarketerToCloud(state.posMarketers[idx]);
-            }
-            if (typeof saveMarketersLocalSnapshot === 'function') {
-              saveMarketersLocalSnapshot();
-            }
-          }
-        }
+        const saved = await addOrUpdatePosMarketer(nextName, safeRate, nextPhoneRaw, cleanName, nextHasPos);
 
         if (typeof updateCashierRevenuesSummary === 'function') {
           updateCashierRevenuesSummary();
@@ -3159,8 +3253,7 @@ function openEditMarketerPrompt(marketerName) {
 
       document.body.appendChild(modalEl);
     }
-
-    function confirmDeleteMarketerModal(marketerName) {
+        function confirmDeleteMarketerModal(marketerName) {
       const isAr = typeof state !== 'undefined' ? state.lang === 'ar' : true;
       const cleanName = String(marketerName || '').trim();
       const escAttr = (v) => (typeof escapeHtmlAttr === 'function'
@@ -3230,25 +3323,54 @@ async function deletePosMarketerRecord(marketerName) {
       const confirmed = await confirmDeleteMarketerModal(cleanName);
       if (!confirmed) return;
 
-      const key = cleanName.toLowerCase();
+      const normKey = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const key = normKey(cleanName);
+
       const removedItems = (Array.isArray(state.posMarketers) ? state.posMarketers : []).filter(
-        (m) => String(m?.name || '').trim().toLowerCase() === key
+        (m) => normKey(m?.name) === key
       );
+      const removedIds = new Set(removedItems.map((m) => String(m?.id || '').trim()).filter(Boolean));
 
       state.posMarketers = (Array.isArray(state.posMarketers) ? state.posMarketers : []).filter(
-        (m) => String(m?.name || '').trim().toLowerCase() !== key
+        (m) => normKey(m?.name) !== key
       );
 
-      if (String(state.posSelectedMarketerId || '').trim().toLowerCase() === key) {
+      // إزالة علامة المسوّق / العمولة من حساب المستخدم في state.users حتى لا يعود للظهور في القائمة
+      if (Array.isArray(state.users)) {
+        state.users.forEach((u) => {
+          if (!u) return;
+          const uKey = normKey(u.nickname || u.name || u.fullName || '');
+          if (uKey === key || removedIds.has(String(u.id || '').trim())) {
+            u.isMarketer = false;
+            u.hasCommission = false;
+            u.marketerCommissionRate = 0;
+            u.commissionRate = 0;
+            u.commission_rate = 0;
+          }
+        });
+        if (typeof saveUsers === 'function') {
+          try { saveUsers(state.users); } catch (_) {}
+        }
+      }
+
+      const selectedVal = String(state.posSelectedMarketerId || '').trim();
+      if (normKey(selectedVal) === key || removedIds.has(selectedVal)) {
         state.posSelectedMarketerId = '';
       }
 
-      // فصل اسم المسوّق المحذوف عن الطلبات/الفواتير المرتبطة به حتى لا يعود للظهور في حسابات المسوّقات
+      const client = typeof resolveAwsaSupabaseClient === 'function'
+        ? resolveAwsaSupabaseClient()
+        : (typeof sb !== 'undefined' ? sb : null);
+
+      // فصل اسم المسوّق المحذوف عن الطلبات/الفواتير المرتبطة به
       const affectedOrders = (Array.isArray(state.orders) ? state.orders : []).filter((o) => {
-        const mVal = String(o?.marketerName || o?.marketer_name || o?.marketer || '').trim().toLowerCase();
+        const mVal = normKey(o?.marketerName || o?.marketer_name || o?.marketer || '');
         const nVal = String(o?.notes || '').toLowerCase();
-        return mVal === key || nVal.includes(key);
+        return mVal === key || nVal.includes(cleanName.toLowerCase());
       });
+
+      const escapedName = cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const noteRegex = new RegExp(`\\s*[—-]?\\s*(?:مسوّق\\s*\\/\\s*مُحيل|مسوق\\s*\\/\\s*محيل|مسوّق|مسوق|referrer)\\s*:\\s*${escapedName}[^\\n—]*`, 'gi');
 
       for (const o of affectedOrders) {
         o.marketerId = null;
@@ -3264,20 +3386,19 @@ async function deletePosMarketerRecord(marketerName) {
         o.marketer_commission_amount = 0;
         o.marketerAssigned = false;
         o.marketer_assigned = false;
-        o.notes = String(o.notes || '')
-          .replace(new RegExp(`\\s*[—-]?\\s*(?:مسوّق\\s*\\/\\s*مُحيل|مسوق\\s*\\/\\s*محيل|مسوّق|مسوق|referrer)\\s*:\\s*${cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\n—]*`, 'gi'), '')
-          .trim();
+        o.notes = String(o.notes || '').replace(noteRegex, '').trim();
 
-        if (typeof sb !== 'undefined' && sb && o.dbId) {
+        const targetOrderId = o.dbId || o.id;
+        if (client && targetOrderId) {
           try {
-            await sb.from('orders').update({
+            await client.from('orders').update({
               marketer_id: null,
               marketer_name: null,
               marketer_commission_rate: 0,
               marketer_commission_amount: 0,
               marketer_assigned: false,
               notes: o.notes
-            }).eq('id', o.dbId);
+            }).eq('id', targetOrderId);
           } catch (err) {
             console.warn('Order marketer detach warning:', err);
           }
@@ -3349,7 +3470,7 @@ async function deletePosMarketerRecord(marketerName) {
       return Array.from(map.values());
     }
 
-    function computeCashierRevenuesData(filterCashierName = '') {
+function computeCashierRevenuesData(filterCashierName = '') {
       const isGM = isCurrentUserGeneralManager();
       const currentCashierName = getActiveCashierIdentityName();
       const effectiveFilter = !isGM
@@ -3412,15 +3533,27 @@ async function deletePosMarketerRecord(marketerName) {
         }, 0);
 
         const rawTotal = extractOrderInvoiceTotal(ord, items);
-        const isReturn = ord.invoiceType === 'return' || rawTotal < 0;
+        const invType = String(ord.invoiceType || ord.invoice_type || '').trim().toLowerCase();
+        const statusStr = String(ord.status || '').trim().toLowerCase();
+        const idStr = String(ord.id || '').trim().toUpperCase();
+        const isReturn = Boolean(
+          ord.isReturn === true ||
+          ord.is_return === true ||
+          invType === 'return' ||
+          statusStr === 'returned' ||
+          idStr.startsWith('RET-') ||
+          rawTotal < 0
+        );
+
         const signedAmount = isReturn ? -Math.abs(rawTotal) : Math.abs(rawTotal);
         const signedItems = isReturn ? -Math.abs(itemsCount) : itemsCount;
 
         const mName = String(ord.marketerName || ord.marketer_name || '').trim();
         const mRate = mName ? (Number(ord.marketerCommissionRate ?? ord.commissionRate ?? 0) || 0) : 0;
+        const savedCommRaw = ord.marketerCommissionAmount ?? ord.marketer_commission_amount;
         const mComm = mName
-          ? (ord.marketerCommissionAmount != null
-              ? Number(ord.marketerCommissionAmount) || 0
+          ? (savedCommRaw != null && savedCommRaw !== ''
+              ? (isReturn ? -Math.abs(Number(savedCommRaw) || 0) : (Number(savedCommRaw) || 0))
               : (signedAmount * mRate) / 100)
           : 0;
 
@@ -3487,7 +3620,7 @@ async function deletePosMarketerRecord(marketerName) {
       };
     }
 
-    function computeStoreAppRevenuesData(statusFilter = 'all') {
+function computeStoreAppRevenuesData(statusFilter = 'all') {
       const orders = Array.isArray(state?.orders) ? state.orders : [];
       const storeOrdersAll = orders.filter(isStoreOrAppOrder);
 
@@ -3507,11 +3640,27 @@ async function deletePosMarketerRecord(marketerName) {
           return sum + qty;
         }, 0);
 
-        const rawTotal = extractOrderInvoiceTotal(ord, items);
-        const amount = Math.abs(rawTotal);
+        const statusKey = String(ord.status || 'pending').toLowerCase();
+        const invType = String(ord.invoiceType || ord.invoice_type || '').trim().toLowerCase();
+        const idStr = String(ord.id || '').trim().toUpperCase();
+        const isCancelled = statusKey === 'cancelled' || statusKey === 'canceled';
+        const isReturn = Boolean(
+          ord.isReturn === true ||
+          ord.is_return === true ||
+          invType === 'return' ||
+          statusKey === 'returned' ||
+          statusKey === 'refunded' ||
+          idStr.startsWith('RET-')
+        );
+
+        const rawTotal = Number(extractOrderInvoiceTotal(ord, items)) || 0;
+        const amount = isCancelled
+          ? 0
+          : (isReturn || rawTotal < 0 ? -Math.abs(rawTotal) : Math.abs(rawTotal));
+        const signedItems = isCancelled ? 0 : (isReturn ? -Math.abs(itemsCount) : itemsCount);
 
         totalOrders += 1;
-        totalProducts += itemsCount;
+        totalProducts += signedItems;
         totalAmount += amount;
 
         const channelRaw = String(ord.source || ord.channel || ord.platform || '').toLowerCase();
@@ -3519,7 +3668,6 @@ async function deletePosMarketerRecord(marketerName) {
           ? 'تطبيق الجوال'
           : 'المتجر الإلكتروني';
 
-        const statusKey = String(ord.status || 'pending').toLowerCase();
         const statusMeta = (typeof ORDER_STATUS_META !== 'undefined' && ORDER_STATUS_META[statusKey])
           ? ORDER_STATUS_META[statusKey]
           : null;
@@ -3532,7 +3680,7 @@ async function deletePosMarketerRecord(marketerName) {
           statusKey,
           statusLabel: statusMeta ? (state.lang === 'ar' ? statusMeta.labelAr : statusMeta.labelEn) : (ord.status || 'قيد التنفيذ'),
           statusBadgeClass: statusMeta ? statusMeta.badgeClass : 'bg-white/10 text-muted',
-          itemsCount,
+          itemsCount: signedItems,
           amount,
           date: String(ord.createdAt || ord.created_at || ord.date || '').slice(0, 10)
         };
@@ -3545,53 +3693,7 @@ async function deletePosMarketerRecord(marketerName) {
         records
       };
     }
-
-async function handleSaveMarketerForm(event) {
-      event.preventDefault();
-      const isAr = typeof state !== 'undefined' ? state.lang === 'ar' : true;
-      const nameInput = document.getElementById('rev-mkt-name');
-      const phoneInput = document.getElementById('rev-mkt-phone');
-      const rateInput = document.getElementById('rev-mkt-rate');
-
-      const nameVal = (nameInput?.value || '').trim();
-      const phoneVal = (phoneInput?.value || '').trim();
-      const rateVal = Number(rateInput?.value || 0);
-
-      if (!nameVal) {
-        if (typeof showToast === 'function') showToast(isAr ? 'أدخل اسم المسوّق أو جالب العميل' : 'Enter marketer name', '⚠️');
-        return;
-      }
-
-      const saved = typeof addOrUpdatePosMarketer === 'function'
-        ? await addOrUpdatePosMarketer(nameVal, rateVal, phoneVal)
-        : null;
-
-      const recordToSync = saved || {
-        name: nameVal,
-        phone: phoneVal,
-        commissionRate: rateVal,
-        hasPosAccount: false,
-        active: true
-      };
-
-      if (typeof syncMarketerToCloud === 'function') {
-        await syncMarketerToCloud(recordToSync);
-      }
-      if (typeof saveMarketersLocalSnapshot === 'function') {
-        saveMarketersLocalSnapshot();
-      }
-      if (typeof updateCashierRevenuesSummary === 'function') {
-        updateCashierRevenuesSummary();
-      }
-
-      if (saved) {
-        if (nameInput) nameInput.value = '';
-        if (phoneInput) phoneInput.value = '';
-        if (rateInput) rateInput.value = '';
-      }
-    }
-
-function openMarketerPayoutRequestModal(marketerName, maxRem) {
+     function openMarketerPayoutRequestModal(marketerName, maxRem) {
       const isAr = typeof state !== 'undefined' ? state.lang === 'ar' : true;
       const escAttr = (v) => (typeof escapeHtmlAttr === 'function'
         ? escapeHtmlAttr(String(v ?? ''))
@@ -3973,7 +4075,7 @@ function openAwsaMarketerPicker(kind) {
       }
     }
 
-    async function handleSaveMarketerForm(event) {
+async function handleSaveMarketerForm(event) {
       if (event && typeof event.preventDefault === 'function') {
         event.preventDefault();
       }
@@ -3988,7 +4090,8 @@ function openAwsaMarketerPicker(kind) {
 
       const nameVal = String(nameInput?.value || '').trim();
       const phoneVal = String(phoneInput?.value || '').trim();
-      const rateVal = Number(rateInput?.value || 0);
+      const rawRate = Number(rateInput?.value ?? 0);
+      const rateVal = Number.isFinite(rawRate) ? Math.max(0, Math.min(100, rawRate)) : 0;
       const hasPosAccount = posSelect ? posSelect.value === 'true' : false;
 
       if (!nameVal) {
@@ -3999,42 +4102,24 @@ function openAwsaMarketerPicker(kind) {
       }
 
       const saved = typeof addOrUpdatePosMarketer === 'function'
-        ? await addOrUpdatePosMarketer(nameVal, rateVal, phoneVal)
+        ? await addOrUpdatePosMarketer(nameVal, rateVal, phoneVal, '', hasPosAccount)
         : null;
 
-      const recordToSync = saved
-        ? { ...saved, name: nameVal, phone: phoneVal || saved.phone || '', commissionRate: rateVal, hasPosAccount, active: true }
-        : { name: nameVal, phone: phoneVal, commissionRate: rateVal, hasPosAccount, active: true };
-
-      if (typeof state !== 'undefined' && Array.isArray(state.posMarketers)) {
-        const idx = state.posMarketers.findIndex(
-          (m) => String(m?.name || '').trim().toLowerCase() === nameVal.toLowerCase()
-        );
-        if (idx >= 0) {
-          state.posMarketers[idx] = { ...state.posMarketers[idx], hasPosAccount };
-        }
-      }
-
-      if (typeof syncMarketerToCloud === 'function') {
-        await syncMarketerToCloud(recordToSync);
-      }
-      if (typeof saveMarketersLocalSnapshot === 'function') {
-        saveMarketersLocalSnapshot();
-      }
       if (typeof updateCashierRevenuesSummary === 'function') {
         updateCashierRevenuesSummary();
       }
 
-      if (nameInput) nameInput.value = '';
-      if (phoneInput) phoneInput.value = '';
-      if (rateInput) rateInput.value = '';
-      if (posSelect) posSelect.value = 'false';
-      if (staffSelect) staffSelect.value = '';
-      if (staffLabel) staffLabel.textContent = isAr ? 'اختيار من الموظفين (اختياري)' : 'Select Staff (Optional)';
-      if (posLabel) posLabel.textContent = isAr ? 'بدون كاشير (خارجي)' : 'No POS (External)';
+      if (saved) {
+        if (nameInput) nameInput.value = '';
+        if (phoneInput) phoneInput.value = '';
+        if (rateInput) rateInput.value = '';
+        if (posSelect) posSelect.value = 'false';
+        if (staffSelect) staffSelect.value = '';
+        if (staffLabel) staffLabel.textContent = isAr ? 'اختيار من الموظفين (اختياري)' : 'Select Staff (Optional)';
+        if (posLabel) posLabel.textContent = isAr ? 'بدون كاشير (خارجي)' : 'No POS (External)';
+      }
     }
-
-    function renderMarketersCommissionsTabHtml(isAr = true) {
+        function renderMarketersCommissionsTabHtml(isAr = true) {
       const acc = typeof computeMarketersAccountingSummary === 'function'
         ? computeMarketersAccountingSummary()
         : { rows: [], totalNetSales: 0, totalNetCommission: 0, totalPaid: 0, totalRemaining: 0 };
@@ -7531,7 +7616,7 @@ function renderFulfillmentModule(isAr) {
       if (typeof updateCashierRevenuesSummary === 'function') updateCashierRevenuesSummary();
       if (typeof renderActiveScreen === 'function') renderActiveScreen();
     }
-    
+
     function isReviewsScreenActive() {
       const tab = state?.bottomTab;
       const subMod = state?.activeSubModule;
@@ -8208,58 +8293,7 @@ function renderModulesHubScreen(isAr) {
 // =========================================================
     // 7. الكاشير ونقاط البيع + نظام المرتجع الكامل + المسوّقات (محددة يدوياً)
     // =========================================================
-function getPosMarketersList() {
-      const saved = Array.isArray(state.posMarketers) ? state.posMarketers : [];
-      const users = Array.isArray(state.users) ? state.users : [];
-      const map = new Map();
-
-      // الحسابات التي تم تحديدها كمسوّق / صاحبة عمولة في حسابات المستخدمين
-      users.forEach((u) => {
-        if (!u || u.active === false || u.isActive === false) return;
-        const rate = Number(u.marketerCommissionRate ?? u.commissionRate ?? u.commission_rate ?? 0) || 0;
-        const isExplicitMarketer = Boolean(u.isMarketer === true || u.hasCommission === true);
-        if (!isExplicitMarketer) return;
-
-        const displayName = String(u.nickname || u.name || u.fullName || '').trim();
-        if (!displayName) return;
-        const key = displayName.toLowerCase();
-        map.set(key, {
-          id: u.id,
-          name: displayName,
-          phone: u.phone || '',
-          commissionRate: rate,
-          hasPosAccount: true,
-          active: true
-        });
-      });
-
-      // المسوّقون / جالبو العملاء المحفوظون مع احترام حالة حساب الكاشير / الموظف
-      saved.forEach((m) => {
-        if (!m || !m.name) return;
-        const cleanName = String(m.name).trim();
-        if (!cleanName) return;
-        const key = cleanName.toLowerCase();
-        const existing = map.get(key);
-        const resolvedHasPos = Boolean(
-          m.hasPosAccount === true ||
-          m.has_pos_account === true ||
-          (existing && existing.hasPosAccount)
-        );
-        map.set(key, {
-          id: m.id || (existing && existing.id) || `mkt-${key}`,
-          name: cleanName,
-          phone: m.phone || (existing && existing.phone) || '',
-          commissionRate: m.commissionRate != null
-            ? (Number(m.commissionRate) || 0)
-            : (m.commission_rate != null ? (Number(m.commission_rate) || 0) : (existing ? existing.commissionRate : 0)),
-          hasPosAccount: resolvedHasPos,
-          active: m.active !== false
-        });
-      });
-
-      return Array.from(map.values()).filter((m) => m.active !== false);
-    }
-function getActivePosMarketerSelection() {
+    function getActivePosMarketerSelection() {
       const currentUser = state?.currentUser || null;
       const role = String(currentUser?.role || '').trim().toLowerCase();
       const isManager = role === 'general_manager';
@@ -8339,7 +8373,7 @@ function getActivePosMarketerSelection() {
 function computeMarketersAccountingSummary() {
       const fromHelper = typeof getPosMarketersList === 'function' ? getPosMarketersList() : [];
       const fromState = Array.isArray(state?.posMarketers) ? state.posMarketers : [];
-      const marketers = [...fromHelper, ...fromState];
+      const marketers = [...fromHelper, ...fromState].filter((m) => m && m.active !== false);
       const orders = Array.isArray(state?.orders) ? state.orders : [];
       const payouts = Array.isArray(state?.marketerPayouts) ? state.marketerPayouts : [];
       const summaryMap = new Map();
@@ -8347,16 +8381,21 @@ function computeMarketersAccountingSummary() {
       const normalizeMarketerKey = (val) =>
         String(val || '').replace(/\s+/g, ' ').trim().toLowerCase();
 
+      const parseRate = (val, fallback = 0) => {
+        if (val === undefined || val === null || val === '') return fallback;
+        const n = Number(String(val).replace(/[^\d.-]/g, ''));
+        return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : fallback;
+      };
+
       const resolveHasPos = (item) =>
         Boolean(item && (item.hasPosAccount === true || item.has_pos_account === true));
 
       const marketerMetaMap = new Map();
       marketers.forEach((m) => {
-        if (!m || m.active === false) return;
         const mLabel = String(m.name || m.marketerName || m.marketer_name || '').replace(/\s+/g, ' ').trim();
         if (!mLabel) return;
         const key = normalizeMarketerKey(mLabel);
-        const rate = Number(m.commissionRate ?? m.commission_rate ?? 0) || 0;
+        const rate = parseRate(m.commissionRate ?? m.commission_rate, 0);
         const updatedAt = m.rateUpdatedAt || m.commissionRateUpdatedAt || m.updatedAt || null;
         if (!marketerMetaMap.has(key) || rate > 0) {
           marketerMetaMap.set(key, { rate, updatedAt });
@@ -8370,7 +8409,7 @@ function computeMarketersAccountingSummary() {
         if (!summaryMap.has(key)) {
           summaryMap.set(key, {
             marketerName: cleanName,
-            commissionRate: Number(rate) || 0,
+            commissionRate: parseRate(rate, 0),
             hasPosAccount: Boolean(hasPosAccount),
             invoicesCount: 0,
             grossSales: 0,
@@ -8385,8 +8424,8 @@ function computeMarketersAccountingSummary() {
           });
         } else {
           const existing = summaryMap.get(key);
-          const numRate = Number(rate) || 0;
-          if (forceRate && numRate >= 0) {
+          const numRate = parseRate(rate, 0);
+          if (forceRate) {
             existing.commissionRate = numRate;
           } else if (numRate > 0 && !existing.commissionRate) {
             existing.commissionRate = numRate;
@@ -8399,11 +8438,10 @@ function computeMarketersAccountingSummary() {
       };
 
       marketers.forEach((m) => {
-        if (!m || m.active === false) return;
         const mLabel = m.name || m.marketerName || m.marketer_name || '';
         const key = normalizeMarketerKey(mLabel);
         const meta = marketerMetaMap.get(key);
-        const rate = meta ? meta.rate : (Number(m.commissionRate ?? m.commission_rate ?? 0) || 0);
+        const rate = meta ? meta.rate : parseRate(m.commissionRate ?? m.commission_rate, 0);
         ensureRow(mLabel, rate, resolveHasPos(m), true);
       });
 
@@ -8414,7 +8452,7 @@ function computeMarketersAccountingSummary() {
         if (!match) return { name: '', rate: 0 };
         return {
           name: String(match[1] || '').replace(/\s+/g, ' ').trim(),
-          rate: Number(match[2] || 0) || 0
+          rate: parseRate(match[2], 0)
         };
       };
 
@@ -8429,7 +8467,7 @@ function computeMarketersAccountingSummary() {
         if (Number.isFinite(direct) && direct !== 0) return direct;
         return items.reduce((sum, it) => {
           const price = Number(it?.price ?? it?.unitPrice ?? it?.unit_price ?? 0) || 0;
-          const qty = Number(it?.qty ?? it?.quantity ?? 1) || 1;
+          const qty = Math.max(1, parseInt(it?.qty ?? it?.quantity, 10) || 1);
           return sum + price * qty;
         }, 0);
       };
@@ -8440,22 +8478,22 @@ function computeMarketersAccountingSummary() {
         const pName = String(p.marketerName || p.marketer_name || '').replace(/\s+/g, ' ').trim();
         if (!pName) return;
         const st = String(p.status || 'paid').toLowerCase();
-        if (st === 'rejected' || st === 'cancelled') return;
+        if (st === 'rejected' || st === 'cancelled' || st === 'canceled') return;
         const key = normalizeMarketerKey(pName);
         const amt = Math.max(0, Number(p.amount) || 0);
+        const cur = paidByMarketerMap.get(key) || { paid: 0, pending: 0 };
         if (st === 'pending') {
-          const cur = paidByMarketerMap.get(key) || { paid: 0, pending: 0 };
           cur.pending += amt;
-          paidByMarketerMap.set(key, cur);
         } else {
-          const cur = paidByMarketerMap.get(key) || { paid: 0, pending: 0 };
           cur.paid += amt;
-          paidByMarketerMap.set(key, cur);
         }
+        paidByMarketerMap.set(key, cur);
       });
 
       orders.forEach((ord) => {
-        if (!ord || String(ord.status || '').toLowerCase() === 'cancelled') return;
+        if (!ord) return;
+        const statusStr = String(ord.status || '').trim().toLowerCase();
+        if (statusStr === 'cancelled' || statusStr === 'canceled') return;
 
         const fromNotes = extractMarketerFromNotes(ord.notes);
 
@@ -8469,22 +8507,38 @@ function computeMarketersAccountingSummary() {
           ''
         ).trim();
 
-        let mRate = Number(
+        let mRate = parseRate(
           ord.marketerCommissionRate ??
           ord.marketer_commission_rate ??
           ord.commissionRate ??
           ord.commission_rate ??
-          fromNotes.rate ??
+          fromNotes.rate,
           0
-        ) || 0;
+        );
 
         const items = Array.isArray(ord.items) ? ord.items : [];
         const rawTotal = resolveOrderTotal(ord, items);
-        const isReturn = ord.invoiceType === 'return' || ord.isReturn === true || rawTotal < 0;
+        const invType = String(ord.invoiceType || ord.invoice_type || '').trim().toLowerCase();
+        const idStr = String(ord.id || '').trim().toUpperCase();
+        const isReturn = Boolean(
+          ord.isReturn === true ||
+          ord.is_return === true ||
+          invType === 'return' ||
+          statusStr === 'returned' ||
+          idStr.startsWith('RET-') ||
+          rawTotal < 0
+        );
         const absAmount = Math.abs(rawTotal);
 
-        if (!mName && isReturn && ord.referenceOrderId) {
-          const refOrd = orders.find((o) => String(o.id) === String(ord.referenceOrderId));
+        const refOrderId = String(ord.referenceOrderId || ord.reference_order_id || '').trim();
+        if (!mName && isReturn && refOrderId) {
+          const refKey = refOrderId.toLowerCase();
+          const refOrd = orders.find((o) => (
+            String(o?.id || '').trim().toLowerCase() === refKey ||
+            String(o?.orderNumber || '').trim().toLowerCase() === refKey ||
+            String(o?.invoiceNumber || '').trim().toLowerCase() === refKey ||
+            String(o?.dbId || '').trim().toLowerCase() === refKey
+          ));
           if (refOrd) {
             const refNotes = extractMarketerFromNotes(refOrd.notes);
             mName = String(
@@ -8494,13 +8548,14 @@ function computeMarketersAccountingSummary() {
               refNotes.name ||
               ''
             ).trim();
-            mRate = Number(
+            mRate = parseRate(
               refOrd.marketerCommissionRate ??
               refOrd.marketer_commission_rate ??
               refOrd.commissionRate ??
-              refNotes.rate ??
+              refOrd.commission_rate ??
+              refNotes.rate,
               0
-            ) || 0;
+            );
           }
         }
 
@@ -8512,7 +8567,7 @@ function computeMarketersAccountingSummary() {
         );
         const meta = marketerMetaMap.get(mKey);
         const hasDefinedRate = Boolean(meta);
-        const definedRate = hasDefinedRate ? Number(meta.rate || 0) : 0;
+        const definedRate = hasDefinedRate ? parseRate(meta.rate, 0) : 0;
 
         const savedCommRaw = ord.marketerCommissionAmount ?? ord.marketer_commission_amount;
         const hasSavedComm = savedCommRaw !== undefined && savedCommRaw !== null && savedCommRaw !== '' && Number(savedCommRaw) !== 0;
@@ -8532,7 +8587,7 @@ function computeMarketersAccountingSummary() {
         if (!row) return;
 
         const commVal = useHistoricalLock && hasSavedComm
-          ? Math.abs(Number(savedCommRaw))
+          ? Math.abs(Number(savedCommRaw) || 0)
           : (absAmount * effectiveRate) / 100;
 
         if (isReturn) {
@@ -8550,7 +8605,7 @@ function computeMarketersAccountingSummary() {
         const pName = String(p.marketerName || p.marketer_name || '').trim();
         if (!pName) return;
         const st = String(p.status || 'paid').toLowerCase();
-        if (st === 'rejected' || st === 'cancelled') return;
+        if (st === 'rejected' || st === 'cancelled' || st === 'canceled') return;
 
         const row = ensureRow(pName, 0, false, false);
         if (!row) return;
@@ -8579,7 +8634,7 @@ function computeMarketersAccountingSummary() {
         totalRemaining: rows.reduce((s, r) => s + r.remainingAmount, 0)
       };
     }
-        function renderMarketersAccountingHtml(isAr = true) {
+      function renderMarketersAccountingHtml(isAr = true) {
       const acc = computeMarketersAccountingSummary();
       const formatMoney = (val) => (typeof formatYer === 'function' ? formatYer(val, isAr) : `${val} ر.ي`);
 
@@ -8652,19 +8707,189 @@ function computeMarketersAccountingSummary() {
       renderActiveScreen();
     }
 
+function getReturnedQtyMapForOrder(orderObj) {
+      const returnedMap = new Map();
+      if (!orderObj) return returnedMap;
+
+      const orders = Array.isArray(state?.orders) ? state.orders : [];
+      const orderKeys = new Set(
+        [orderObj.id, orderObj.orderNumber, orderObj.invoiceNumber, orderObj.dbId]
+          .map((v) => String(v || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+
+      const extractRefKeysFromReturnOrder = (rOrd) => {
+        const keys = new Set(
+          [
+            rOrd?.referenceOrderId,
+            rOrd?.reference_order_id,
+            rOrd?.sourceOrderId,
+            rOrd?.source_order_id
+          ]
+            .map((v) => String(v || '').trim().toLowerCase())
+            .filter(Boolean)
+        );
+
+        const textBlob = `${rOrd?.address || ''} ${rOrd?.notes || ''}`;
+        const matches = textBlob.match(/(?:INV|ORD|RET)-\d+/gi) || [];
+        matches.forEach((m) => keys.add(String(m).trim().toLowerCase()));
+        return keys;
+      };
+
+      const normalizeProdBase = (it, idx = 0) => {
+        const rawProdId = String(it?.productId || it?.product_id || '').trim().toLowerCase();
+        const sku = String(it?.sku || '').trim().toLowerCase();
+        const name = String(it?.nameEn || it?.nameAr || it?.product_name || idx).trim().toLowerCase();
+        return rawProdId || (sku && sku !== 'awsa-sku' ? sku : '') || name || String(idx);
+      };
+
+      const normalizeItemKeys = (it, idx = 0) => {
+        const rawProdId = String(it?.productId || it?.product_id || '').trim().toLowerCase();
+        const sku = String(it?.sku || '').trim().toLowerCase();
+        const shade = String(it?.shadeEn || it?.shadeAr || it?.shade_name || 'standard').trim().toLowerCase();
+        const name = String(it?.nameEn || it?.nameAr || it?.product_name || idx).trim().toLowerCase();
+
+        const keys = [];
+        if (rawProdId) keys.push(`${rawProdId}__${shade}`);
+        if (sku && sku !== 'awsa-sku') keys.push(`${sku}__${shade}`);
+        if (name) keys.push(`${name}__${shade}`);
+        if (keys.length === 0) keys.push(`${idx}__${shade}`);
+        return keys;
+      };
+
+      const returnOrders = orders.filter((o) => {
+        if (!o) return false;
+        const st = String(o.status || '').trim().toLowerCase();
+        if (st === 'cancelled' || st === 'canceled') return false;
+        const invType = String(o.invoiceType || o.invoice_type || '').trim().toLowerCase();
+        const idStr = String(o.id || '').trim().toUpperCase();
+        const isRet = Boolean(
+          o.isReturn === true ||
+          o.is_return === true ||
+          invType === 'return' ||
+          st === 'returned' ||
+          idStr.startsWith('RET-') ||
+          Number(o.totalYer ?? o.total_yer ?? 0) < 0
+        );
+        if (!isRet) return false;
+
+        const refKeys = extractRefKeysFromReturnOrder(o);
+        return Array.from(refKeys).some((k) => orderKeys.has(k));
+      });
+
+      const sourceItems = Array.isArray(orderObj.items) ? orderObj.items : [];
+      const sourceEntries = sourceItems.map((it, idx) => ({
+        idx,
+        base: normalizeProdBase(it, idx),
+        keys: normalizeItemKeys(it, idx)
+      }));
+
+      returnOrders.forEach((rOrd) => {
+        const rItems = Array.isArray(rOrd.items) ? rOrd.items : [];
+        rItems.forEach((it, idx) => {
+          const qty = Math.max(1, parseInt(it?.qty || it?.quantity, 10) || 1);
+          const rKeys = normalizeItemKeys(it, idx);
+          const rBase = normalizeProdBase(it, idx);
+
+          // 1) مطابقة دقيقة (منتج + درجة)
+          let matched = sourceEntries.find((s) => s.keys.some((k) => rKeys.includes(k)));
+
+          // 2) مطابقة حسب المنتج فقط إذا اختلفت تسمية الدرجة
+          if (!matched) {
+            matched = sourceEntries.find((s) => s.base && rBase && s.base === rBase);
+          }
+
+          // 3) مطابقة مباشرة إذا كانت الفاتورة والمرتجع يحتويان على صنف واحد فقط
+          if (!matched && sourceEntries.length === 1 && rItems.length === 1) {
+            matched = sourceEntries[0];
+          }
+
+          const targetKey = matched ? matched.keys[0] : rKeys[0];
+          returnedMap.set(targetKey, (returnedMap.get(targetKey) || 0) + qty);
+        });
+      });
+
+      return returnedMap;
+    }    
     function getReturnableOrdersList() {
-      return state.orders.filter((o) => o.invoiceType !== 'return' && o.status !== 'cancelled');
+      const orders = Array.isArray(state?.orders) ? state.orders : [];
+      const normalizeItemKey = (it, idx = 0) => {
+        const rawProdId = String(it?.productId || it?.product_id || '').trim().toLowerCase();
+        const sku = String(it?.sku || '').trim().toLowerCase();
+        const shade = String(it?.shadeEn || it?.shadeAr || it?.shade_name || 'standard').trim().toLowerCase();
+        const name = String(it?.nameEn || it?.nameAr || it?.product_name || idx).trim().toLowerCase();
+        const prodKey = rawProdId || sku || name;
+        return `${prodKey}__${shade}`;
+      };
+
+      return orders
+        .filter((o) => {
+          if (!o) return false;
+          const st = String(o.status || '').trim().toLowerCase();
+          const invType = String(o.invoiceType || o.invoice_type || '').trim().toLowerCase();
+          const idStr = String(o.id || '').trim().toUpperCase();
+          const isReturnDoc = Boolean(
+            o.isReturn === true ||
+            o.is_return === true ||
+            invType === 'return' ||
+            st === 'returned' ||
+            idStr.startsWith('RET-') ||
+            Number(o.totalYer ?? o.total_yer ?? 0) < 0
+          );
+          return !isReturnDoc && st !== 'cancelled' && st !== 'canceled';
+        })
+        .map((o) => {
+          const items = Array.isArray(o.items) ? o.items : [];
+          const returnedMap = getReturnedQtyMapForOrder(o);
+
+          let totalSoldQty = 0;
+          let totalReturnedQty = 0;
+          let totalRemainingQty = 0;
+
+          const enrichedItems = items.map((it, idx) => {
+            const soldQty = Math.max(1, parseInt(it?.qty || it?.quantity, 10) || 1);
+            const itemKey = normalizeItemKey(it, idx);
+            const alreadyReturned = Math.min(soldQty, Math.max(0, returnedMap.get(itemKey) || 0));
+            const remainingQty = Math.max(0, soldQty - alreadyReturned);
+
+            totalSoldQty += soldQty;
+            totalReturnedQty += alreadyReturned;
+            totalRemainingQty += remainingQty;
+
+            return {
+              ...it,
+              _returnItemKey: itemKey,
+              _soldQty: soldQty,
+              _returnedQty: alreadyReturned,
+              _remainingQty: remainingQty,
+              _fullyReturned: remainingQty <= 0
+            };
+          });
+
+          const isFullyReturned = items.length > 0 && totalRemainingQty <= 0;
+
+          return {
+            ...o,
+            items: enrichedItems,
+            _totalSoldQty: totalSoldQty,
+            _totalReturnedQty: totalReturnedQty,
+            _totalRemainingQty: totalRemainingQty,
+            _isFullyReturned: isFullyReturned
+          };
+        });
     }
 
     function selectReturnSourceOrder(orderId) {
-      state.selectedReturnSourceOrderId = String(orderId || '');
+      const targetId = String(orderId || '');
+      state.selectedReturnSourceOrderId = targetId;
       state.returnInvoiceSelectedQtys = {};
-      const ord = getReturnableOrdersList().find((o) => o.id === state.selectedReturnSourceOrderId);
-      if (ord && Array.isArray(ord.items)) {
+
+      const ord = getReturnableOrdersList().find((o) => String(o.id) === targetId);
+      if (ord && !ord._isFullyReturned && Array.isArray(ord.items)) {
         ord.items.forEach((it, idx) => {
-          const maxQ = Math.max(1, parseInt(it.qty || it.quantity, 10) || 1);
+          const maxRemaining = Math.max(0, parseInt(it._remainingQty ?? it.qty ?? it.quantity, 10) || 0);
           const key = it.id || `${ord.id}_${idx}`;
-          state.returnInvoiceSelectedQtys[key] = maxQ;
+          state.returnInvoiceSelectedQtys[key] = maxRemaining;
         });
       }
       renderActiveScreen();
@@ -8676,23 +8901,35 @@ function computeMarketersAccountingSummary() {
       renderActiveScreen();
     }
 
-    function addSelectedInvoiceItemsToReturnCart() {
+function addSelectedInvoiceItemsToReturnCart() {
       const isAr = state.lang === 'ar';
-      const ord = getReturnableOrdersList().find((o) => o.id === state.selectedReturnSourceOrderId);
+      const ord = getReturnableOrdersList().find((o) => String(o.id) === String(state.selectedReturnSourceOrderId));
       if (!ord || !Array.isArray(ord.items) || ord.items.length === 0) {
         showToast(isAr ? 'اختر فاتورة أو طلباً أولاً' : 'Select an invoice or order first', '⚠️');
         return;
       }
 
+      if (ord._isFullyReturned) {
+        showToast(
+          isAr ? 'هذه الفاتورة مقفلة لأن جميع منتجاتها تم إرجاعها مسبقاً' : 'This invoice is locked because all items were already returned',
+          '🔒'
+        );
+        return;
+      }
+
       let addedAny = 0;
       ord.items.forEach((it, idx) => {
-        const maxQ = Math.max(1, parseInt(it.qty || it.quantity, 10) || 1);
-        const key = it.id || `${ord.id}_${idx}`;
-        const chosenQty = state.returnInvoiceSelectedQtys[key] != null
-          ? Math.max(0, Math.min(maxQ, parseInt(state.returnInvoiceSelectedQtys[key], 10) || 0))
-          : maxQ;
+        const soldQ = Math.max(1, parseInt(it._soldQty ?? it.qty ?? it.quantity, 10) || 1);
+        const alreadyReturnedQ = Math.max(0, parseInt(it._returnedQty || 0, 10) || 0);
+        const remainingAllowed = Math.max(0, parseInt(it._remainingQty ?? (soldQ - alreadyReturnedQ), 10) || 0);
+        if (remainingAllowed <= 0) return;
 
-        if (chosenQty > 0) {
+        const key = it.id || `${ord.id}_${idx}`;
+        const requestedQty = state.returnInvoiceSelectedQtys?.[key] != null
+          ? Math.max(0, Math.min(remainingAllowed, parseInt(state.returnInvoiceSelectedQtys[key], 10) || 0))
+          : remainingAllowed;
+
+        if (requestedQty > 0) {
           const prodRef = findMatchingProductForItem(it);
           const shadeRef = findMatchingShadeForItem(prodRef, it);
           const unitPrice = Number(it.price ?? it.unit_price) || (prodRef ? Number(prodRef.price) || 0 : 0);
@@ -8702,38 +8939,48 @@ function computeMarketersAccountingSummary() {
           const sHex = it.shadeHex || (shadeRef && shadeRef.hex) || '#D4AF37';
           const cartKey = `${pId}__${sEn}`;
 
-          const existing = state.returnCart.find((r) => r.cartKey === cartKey);
-          if (existing) {
-            existing.qty = Math.min(maxQ, existing.qty + chosenQty);
-          } else {
-            state.returnCart.push({
-              cartKey,
-              productId: pId,
-              sku: it.sku || (prodRef && prodRef.sku) || 'AWSA-SKU',
-              nameAr: it.nameAr || it.product_name || (prodRef && prodRef.nameAr) || 'منتج',
-              nameEn: it.nameEn || it.product_name || (prodRef && prodRef.nameEn) || 'Product',
-              shadeAr: sAr,
-              shadeEn: sEn,
-              shadeHex: sHex,
-              price: unitPrice,
-              qty: chosenQty,
-              sourceOrderId: ord.id
-            });
+          const existingInCartForSameOrder = state.returnCart.find(
+            (r) => r.cartKey === cartKey && String(r.sourceOrderId || '') === String(ord.id)
+          );
+          const currentCartQty = existingInCartForSameOrder ? (parseInt(existingInCartForSameOrder.qty, 10) || 0) : 0;
+          const canAddNow = Math.max(0, remainingAllowed - currentCartQty);
+          const actualAdd = Math.min(requestedQty, canAddNow);
+
+          if (actualAdd > 0) {
+            if (existingInCartForSameOrder) {
+              existingInCartForSameOrder.qty = currentCartQty + actualAdd;
+            } else {
+              state.returnCart.push({
+                cartKey,
+                productId: pId,
+                sku: it.sku || (prodRef && prodRef.sku) || 'AWSA-SKU',
+                nameAr: it.nameAr || it.product_name || (prodRef && prodRef.nameAr) || 'منتج',
+                nameEn: it.nameEn || it.product_name || (prodRef && prodRef.nameEn) || 'Product',
+                shadeAr: sAr,
+                shadeEn: sEn,
+                shadeHex: sHex,
+                price: unitPrice,
+                qty: actualAdd,
+                sourceOrderId: ord.id
+              });
+            }
+            addedAny += actualAdd;
           }
-          addedAny += chosenQty;
         }
       });
 
       if (addedAny <= 0) {
-        showToast(isAr ? 'حدد كمية أكبر من صفر لإرجاعها' : 'Select a quantity greater than 0', '⚠️');
+        showToast(
+          isAr ? 'لا توجد كمية متبقية قابلة للإرجاع في هذه الفاتورة' : 'No remaining returnable quantity in this invoice',
+          '⚠️'
+        );
         return;
       }
 
       renderActiveScreen();
       showToast(isAr ? `تمت إضافة ${addedAny} قطع من الفاتورة ${ord.id} إلى قائمة المرتجع` : `Added ${addedAny} items to return list`, '↩️');
     }
-
-    function addProductToReturnCart(productId) {
+        function addProductToReturnCart(productId) {
       const isAr = state.lang === 'ar';
       const prod = state.products.find((p) => ensureUuid(p.id) === ensureUuid(productId));
       if (!prod) return;
@@ -8781,7 +9028,7 @@ function computeMarketersAccountingSummary() {
       renderActiveScreen();
     }
 
-    async function confirmAndIssueReturnInvoice(event) {
+async function confirmAndIssueReturnInvoice(event) {
       event.preventDefault();
       const isAr = state.lang === 'ar';
       if (state.returnCart.length === 0) {
@@ -8814,19 +9061,39 @@ function computeMarketersAccountingSummary() {
 
       const retId = 'RET-' + String(Date.now()).slice(-6);
       const dateStr = new Date().toISOString().slice(0, 10);
-      const refOrderId = state.selectedReturnSourceOrderId || returnItems[0]?.sourceOrderId || '';
+      const refOrderId = String(state.selectedReturnSourceOrderId || returnItems[0]?.sourceOrderId || '').trim();
+
+      const activeCashierName = typeof getActiveCashierIdentityName === 'function'
+        ? String(getActiveCashierIdentityName() || '').trim()
+        : '';
+      const activeUser = typeof state !== 'undefined' ? state.currentUser : null;
+      const activeCashierId = activeUser?.id || activeUser?.uid || null;
 
       let refMarketerName = '';
       let refMarketerId = '';
       let refCommissionRate = 0;
+      let refCashierName = '';
+      let refCashierId = null;
+
       if (refOrderId) {
-        const refOrd = state.orders.find((o) => String(o.id) === String(refOrderId));
+        const refKey = refOrderId.toLowerCase();
+        const refOrd = (Array.isArray(state.orders) ? state.orders : []).find((o) => (
+          String(o?.id || '').trim().toLowerCase() === refKey ||
+          String(o?.orderNumber || '').trim().toLowerCase() === refKey ||
+          String(o?.invoiceNumber || '').trim().toLowerCase() === refKey ||
+          String(o?.dbId || '').trim().toLowerCase() === refKey
+        ));
         if (refOrd) {
           refMarketerName = String(refOrd.marketerName || refOrd.marketer_name || '').trim();
           refMarketerId = String(refOrd.marketerId || refOrd.marketer_id || '').trim();
-          refCommissionRate = Number(refOrd.marketerCommissionRate ?? refOrd.commissionRate ?? 0) || 0;
+          refCommissionRate = Number(refOrd.marketerCommissionRate ?? refOrd.commissionRate ?? refOrd.commission_rate ?? 0) || 0;
+          refCashierName = String(refOrd.cashierName || refOrd.cashier_name || '').trim();
+          refCashierId = refOrd.cashierId || refOrd.cashier_id || null;
         }
       }
+
+      const resolvedCashierName = refCashierName || activeCashierName || (activeUser?.nickname || activeUser?.name || '');
+      const resolvedCashierId = refCashierId || activeCashierId;
       const deductedCommissionAmount = refMarketerName ? -Math.abs((absReturnTotal * refCommissionRate) / 100) : 0;
 
       const returnOrderRecord = {
@@ -8834,12 +9101,24 @@ function computeMarketersAccountingSummary() {
         dbId: generateUuidV4(),
         source: 'pos',
         invoiceType: 'return',
+        invoice_type: 'return',
+        isReturn: true,
+        is_return: true,
         returnSubMode: state.returnSubMode,
         referenceOrderId: refOrderId,
-        marketerId: refMarketerId,
+        reference_order_id: refOrderId,
+        cashierId: resolvedCashierId,
+        cashier_id: resolvedCashierId,
+        cashierName: resolvedCashierName,
+        cashier_name: resolvedCashierName,
+        marketerId: refMarketerId || null,
+        marketer_id: refMarketerId || null,
         marketerName: refMarketerName,
+        marketer_name: refMarketerName,
         marketerCommissionRate: refCommissionRate,
+        marketer_commission_rate: refCommissionRate,
         marketerCommissionAmount: deductedCommissionAmount,
+        marketer_commission_amount: deductedCommissionAmount,
         paymentMethod,
         customerName: custName,
         phone: custPhone,
@@ -8851,6 +9130,7 @@ function computeMarketersAccountingSummary() {
         totalYer: negativeTotalYer,
         status: 'returned',
         stockDeducted: false,
+        stockRestored: Boolean(restored),
         createdAt: dateStr,
         notes: returnReason ? `سبب المرتجع: ${returnReason}` : 'فاتورة مرتجع وخصم من الإيرادات',
         items: returnItems
@@ -8869,6 +9149,7 @@ function computeMarketersAccountingSummary() {
         id: retId,
         isReturn: true,
         referenceOrderId: refOrderId,
+        cashierName: resolvedCashierName,
         marketerName: refMarketerName,
         date: dateStr,
         customerName: custName,
@@ -9110,13 +9391,30 @@ function computeMarketersAccountingSummary() {
       renderActiveScreen();
     }
 
+state.returnInvoicePickerOpen = Boolean(state.returnInvoicePickerOpen);
+
+    function toggleReturnInvoicePicker(forceOpen = null) {
+      state.returnInvoicePickerOpen = typeof forceOpen === 'boolean'
+        ? forceOpen
+        : !state.returnInvoicePickerOpen;
+      renderActiveScreen();
+    }
+
+    function pickReturnSourceOrderFromModal(orderId) {
+      state.returnInvoicePickerOpen = false;
+      selectReturnSourceOrder(orderId);
+    }
+
     function renderReturnWorkspace(isAr) {
       const returnableOrders = getReturnableOrdersList();
       const searchQuery = String(state.returnInvoiceSearchQuery || '').trim();
       const normalizedQuery = searchQuery.toLowerCase();
 
       const filteredOrders = normalizedQuery
-        ? returnableOrders.filter((o) => String(o.id || '').toLowerCase().includes(normalizedQuery))
+        ? returnableOrders.filter((o) =>
+            String(o.id || '').toLowerCase().includes(normalizedQuery) ||
+            String(o.customerName || '').toLowerCase().includes(normalizedQuery)
+          )
         : returnableOrders;
 
       const exactMatchedOrder = normalizedQuery
@@ -9124,9 +9422,15 @@ function computeMarketersAccountingSummary() {
         : null;
 
       const effectiveSourceOrderId = exactMatchedOrder ? exactMatchedOrder.id : state.selectedReturnSourceOrderId;
-      const activeSourceOrder = returnableOrders.find((o) => o.id === effectiveSourceOrderId) || null;
+      const activeSourceOrder = returnableOrders.find((o) => String(o.id) === String(effectiveSourceOrderId)) || null;
+      const isSourceLocked = Boolean(activeSourceOrder && activeSourceOrder._isFullyReturned);
+
       const returnTotalAbs = state.returnCart.reduce((s, it) => s + (Number(it.price) || 0) * (parseInt(it.qty, 10) || 1), 0);
       const returnTotalItems = state.returnCart.reduce((s, it) => s + (parseInt(it.qty, 10) || 1), 0);
+
+      const escAttr = (v) => (typeof escapeHtmlAttr === 'function'
+        ? escapeHtmlAttr(String(v ?? ''))
+        : String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
 
       return `
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-start">
@@ -9158,7 +9462,7 @@ function computeMarketersAccountingSummary() {
                       type="text"
                       inputmode="numeric"
                       autocomplete="off"
-                      value="${searchQuery.replace(/"/g, '&quot;')}"
+                      value="${escAttr(searchQuery)}"
                       oninput="handleReturnInvoiceNumberInput(this.value)"
                       placeholder="${isAr ? 'أدخل رقم الفاتورة...' : 'Enter invoice number...'}"
                       class="w-full px-4 py-3 rounded-2xl jarir-subtle font-mono font-bold text-xs sm:text-sm focus:outline-none"
@@ -9178,16 +9482,94 @@ function computeMarketersAccountingSummary() {
                   ` : ''}
                 </div>
 
-                <div>
+                <div class="relative">
                   <label class="block text-xs font-extrabold mb-1.5">${isAr ? 'اختر الفاتورة أو الطلب المراد الإرجاع منه:' : 'Select Invoice / Order to Return From:'}</label>
-                  <select onchange="selectReturnSourceOrder(this.value)" class="w-full px-4 py-3 rounded-2xl jarir-subtle font-bold text-xs sm:text-sm focus:outline-none">
-                    <option value="">${isAr ? '-- اختر فاتورة أو طلباً --' : '-- Select Invoice / Order --'}</option>
-                    ${filteredOrders.map((o) => `
-                      <option value="${o.id}" ${o.id === effectiveSourceOrderId ? 'selected' : ''}>
-                        ${o.id} — ${o.customerName || 'عميل'} (${formatYer(o.totalYer || 0, isAr)}) • ${o.createdAt || ''}
-                      </option>
-                    `).join('')}
-                  </select>
+                  <button type="button" onclick="toggleReturnInvoicePicker()"
+                    class="w-full px-4 py-3.5 rounded-2xl jarir-subtle border border-[#D4AF37]/35 hover:border-[#D4AF37] transition flex items-center justify-between gap-3 text-start">
+                    <div class="min-w-0 flex-1">
+                      ${activeSourceOrder ? `
+                        <div class="flex items-center gap-2 flex-wrap">
+                          <span class="font-mono font-black text-xs sm:text-sm jarir-accent-text">${escAttr(activeSourceOrder.id)}</span>
+                          <span class="font-black text-xs sm:text-sm truncate">${escAttr(activeSourceOrder.customerName || 'عميل')}</span>
+                          <span class="px-2 py-0.5 rounded-lg text-[10px] font-black ${
+                            activeSourceOrder._isFullyReturned
+                              ? 'bg-red-500/15 text-red-400'
+                              : 'bg-emerald-500/15 text-emerald-400'
+                          }">
+                            ${activeSourceOrder._isFullyReturned
+                              ? (isAr ? '🔒 مرتجعة بالكامل' : '🔒 Locked')
+                              : (isAr ? `متبقي: ${activeSourceOrder._totalRemainingQty}` : `Rem: ${activeSourceOrder._totalRemainingQty}`)}
+                          </span>
+                        </div>
+                        <div class="text-[11px] text-muted font-bold mt-0.5">
+                          ${formatYer(activeSourceOrder.totalYer || 0, isAr)} • ${escAttr(activeSourceOrder.createdAt || '')}
+                        </div>
+                      ` : `
+                        <span class="text-xs sm:text-sm font-bold text-muted">
+                          ${isAr ? '-- اضغط لفتح نافذة اختيار الفاتورة --' : '-- Tap to open invoice picker --'}
+                        </span>
+                      `}
+                    </div>
+                    <span class="px-3 py-1.5 rounded-xl jarir-accent-soft jarir-accent-text text-xs font-black shrink-0">
+                      ${state.returnInvoicePickerOpen ? '▲' : '▼'} ${isAr ? 'اختيار' : 'Pick'}
+                    </span>
+                  </button>
+
+                  ${state.returnInvoicePickerOpen ? `
+                    <div class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4" onclick="toggleReturnInvoicePicker(false)">
+                      <div class="w-full max-w-xl jarir-card rounded-3xl border border-[#D4AF37]/40 shadow-2xl overflow-hidden" onclick="event.stopPropagation()">
+                        <div class="p-4 sm:p-5 border-b border-theme flex items-center justify-between gap-3">
+                          <div>
+                            <span class="text-[10px] font-extrabold jarir-accent-text uppercase">AWSA LUXE PICKER</span>
+                            <h3 class="text-sm sm:text-base font-black">${isAr ? 'اختيار فاتورة أو طلب للإرجاع' : 'Select Invoice to Return From'}</h3>
+                          </div>
+                          <button type="button" onclick="toggleReturnInvoicePicker(false)" class="w-9 h-9 rounded-xl jarir-subtle font-black text-xs hover:border-[#D4AF37]">✕</button>
+                        </div>
+                        <div class="p-3 sm:p-4 max-h-[65vh] overflow-y-auto space-y-2">
+                          ${filteredOrders.length === 0 ? `
+                            <div class="py-10 text-center text-xs text-muted font-bold">
+                              ${isAr ? 'لا توجد فواتير مطابقة' : 'No matching invoices'}
+                            </div>
+                          ` : filteredOrders.map((o) => {
+                            const isSelected = String(o.id) === String(effectiveSourceOrderId);
+                            const isLocked = Boolean(o._isFullyReturned);
+                            return `
+                              <button type="button" onclick="pickReturnSourceOrderFromModal('${escAttr(o.id)}')"
+                                class="w-full p-3.5 rounded-2xl border text-start transition flex items-center justify-between gap-3 ${
+                                  isSelected
+                                    ? 'jarir-accent-soft border-[#D4AF37] ring-1 ring-[#D4AF37]'
+                                    : isLocked
+                                      ? 'bg-white/[0.02] border-white/10 opacity-70 hover:border-red-500/40'
+                                      : 'jarir-subtle border-theme hover:border-[#D4AF37]/60'
+                                }">
+                                <div class="min-w-0 flex-1">
+                                  <div class="flex items-center gap-2 flex-wrap">
+                                    <span class="font-mono font-black text-xs sm:text-sm jarir-accent-text">${escAttr(o.id)}</span>
+                                    <span class="font-black text-xs sm:text-sm truncate">${escAttr(o.customerName || 'عميل')}</span>
+                                    <span class="px-2 py-0.5 rounded-lg text-[10px] font-black ${
+                                      isLocked
+                                        ? 'bg-red-500/15 text-red-400'
+                                        : 'bg-emerald-500/15 text-emerald-400'
+                                    }">
+                                      ${isLocked
+                                        ? (isAr ? '🔒 مرتجعة بالكامل' : '🔒 Locked')
+                                        : (isAr ? `متبقي: ${o._totalRemainingQty}` : `Rem: ${o._totalRemainingQty}`)}
+                                    </span>
+                                  </div>
+                                  <div class="text-[11px] text-muted font-bold mt-1">
+                                    ${formatYer(o.totalYer || 0, isAr)} • ${escAttr(o.createdAt || '')}
+                                  </div>
+                                </div>
+                                <span class="text-xs font-black ${isSelected ? 'jarir-accent-text' : 'text-muted'}">
+                                  ${isSelected ? '✓' : '←'}
+                                </span>
+                              </button>
+                            `;
+                          }).join('')}
+                        </div>
+                      </div>
+                    </div>
+                  ` : ''}
                 </div>
 
                 ${!activeSourceOrder ? `
@@ -9198,45 +9580,79 @@ function computeMarketersAccountingSummary() {
                         ? (isAr ? 'لا توجد فواتير أو طلبات سابقة متاحة للإرجاع حالياً — يمكنك استخدام تبويب «إرجاع منتج»' : 'No previous invoices available — use "By Product"')
                         : searchQuery && filteredOrders.length === 0
                         ? (isAr ? 'لا توجد فاتورة مطابقة لرقم الفاتورة المدخل' : 'No invoice matches the entered number')
-                        : (isAr ? 'اختر فاتورة من القائمة أعلاه لعرض أصنافها وتحديد الكميات المرتجعة' : 'Select an invoice above to view its items')}
+                        : (isAr ? 'اختر فاتورة من النافذة أعلاه لعرض أصنافها وتحديد الكميات المرتجعة' : 'Select an invoice above to view its items')}
                     </p>
                   </div>
                 ` : `
                   <div class="p-3.5 rounded-2xl jarir-subtle flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div>
-                      <span class="font-black jarir-accent-text">${activeSourceOrder.id}</span>
-                      <span class="font-bold ms-2">${activeSourceOrder.customerName || '—'}</span>
-                      ${activeSourceOrder.phone ? `<span class="font-mono text-muted ms-2">(${activeSourceOrder.phone})</span>` : ''}
-                      ${activeSourceOrder.marketerName ? `<span class="px-2 py-0.5 rounded-lg jarir-accent-soft jarir-accent-text font-black ms-2">${isAr ? 'مسوّق/مُحيل:' : 'Referrer:'} ${activeSourceOrder.marketerName}</span>` : ''}
+                      <span class="font-black jarir-accent-text">${escAttr(activeSourceOrder.id)}</span>
+                      <span class="font-bold ms-2">${escAttr(activeSourceOrder.customerName || '—')}</span>
+                      ${activeSourceOrder.phone ? `<span class="font-mono text-muted ms-2">(${escAttr(activeSourceOrder.phone)})</span>` : ''}
+                      ${activeSourceOrder.marketerName ? `<span class="px-2 py-0.5 rounded-lg jarir-accent-soft jarir-accent-text font-black ms-2">${isAr ? 'مسوّق/مُحيل:' : 'Referrer:'} ${escAttr(activeSourceOrder.marketerName)}</span>` : ''}
                     </div>
-                    <span class="font-black text-emerald-400">${formatYer(activeSourceOrder.totalYer || 0, isAr)}</span>
+                    <div class="flex items-center gap-2">
+                      ${isSourceLocked
+                        ? `<span class="px-2.5 py-1 rounded-lg bg-red-500/15 text-red-400 font-black">🔒 ${isAr ? 'مقفلة — مرتجعة بالكامل' : 'Locked'}</span>`
+                        : `<span class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-400 font-black">${isAr ? 'متبقي للإرجاع:' : 'Rem:'} ${activeSourceOrder._totalRemainingQty}</span>`
+                      }
+                      <span class="font-black text-emerald-400">${formatYer(activeSourceOrder.totalYer || 0, isAr)}</span>
+                    </div>
                   </div>
+
+                  ${isSourceLocked ? `
+                    <div class="p-3.5 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs font-black text-red-400 text-center">
+                      ${isAr ? 'تم إرجاع جميع منتجات هذه الفاتورة مسبقاً وهي مقفلة ولا يمكن إرجاعها مرة أخرى.' : 'All items of this invoice have already been returned and it is locked.'}
+                    </div>
+                  ` : ''}
 
                   <div class="space-y-2.5">
                     ${(activeSourceOrder.items || []).map((it, idx) => {
-                      const maxQ = Math.max(1, parseInt(it.qty || it.quantity, 10) || 1);
+                      const soldQ = Math.max(1, parseInt(it._soldQty ?? it.qty ?? it.quantity, 10) || 1);
+                      const returnedQ = Math.max(0, parseInt(it._returnedQty || 0, 10) || 0);
+                      const remQ = Math.max(0, parseInt(it._remainingQty ?? (soldQ - returnedQ), 10) || 0);
+                      const isItemLocked = remQ <= 0;
+
                       const key = it.id || `${activeSourceOrder.id}_${idx}`;
-                      const curVal = state.returnInvoiceSelectedQtys[key] != null ? state.returnInvoiceSelectedQtys[key] : maxQ;
+                      const rawCur = state.returnInvoiceSelectedQtys[key] != null
+                        ? Math.max(0, Math.min(remQ, parseInt(state.returnInvoiceSelectedQtys[key], 10) || 0))
+                        : remQ;
                       const unitPrice = Number(it.price ?? it.unit_price) || 0;
+
                       return `
-                        <div class="p-3 rounded-2xl jarir-subtle flex flex-wrap items-center justify-between gap-3">
+                        <div class="p-3 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
+                          isItemLocked
+                            ? 'bg-white/[0.03] border-white/10 opacity-60'
+                            : 'jarir-subtle border-theme'
+                        }">
                           <div class="min-w-0 flex-1">
-                            <div class="text-xs sm:text-sm font-black truncate">${isAr ? (it.nameAr || it.product_name) : (it.nameEn || it.product_name)}</div>
-                            <div class="text-[11px] jarir-accent-text font-bold">${isAr ? (it.shadeAr || it.shade_name || 'قياسي') : (it.shadeEn || it.shade_name || 'Standard')} • ${formatYer(unitPrice, isAr)} (${isAr ? 'مباع:' : 'Sold:'} ${maxQ})</div>
+                            <div class="flex items-center gap-2 flex-wrap">
+                              <span class="text-xs sm:text-sm font-black truncate ${isItemLocked ? 'line-through text-muted' : ''}">${escAttr(isAr ? (it.nameAr || it.product_name) : (it.nameEn || it.product_name))}</span>
+                              ${isItemLocked
+                                ? `<span class="px-2 py-0.5 rounded-lg bg-zinc-500/20 text-zinc-300 text-[10px] font-black">${isAr ? 'تم إرجاعه سابقاً' : 'Already Returned'}</span>`
+                                : returnedQ > 0
+                                  ? `<span class="px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-300 text-[10px] font-black">${isAr ? `مرتجع سابقاً: ${returnedQ}` : `Returned: ${returnedQ}`}</span>`
+                                  : ''
+                              }
+                            </div>
+                            <div class="text-[11px] jarir-accent-text font-bold">${escAttr(isAr ? (it.shadeAr || it.shade_name || 'قياسي') : (it.shadeEn || it.shade_name || 'Standard'))} • ${formatYer(unitPrice, isAr)} (${isAr ? 'مباع:' : 'Sold:'} ${soldQ} • ${isAr ? 'متبقي:' : 'Rem:'} ${remQ})</div>
                           </div>
                           <div class="flex items-center gap-2 shrink-0">
                             <span class="text-[11px] font-bold text-muted">${isAr ? 'كمية الإرجاع:' : 'Return Qty:'}</span>
-                            <input type="number" min="0" max="${maxQ}" value="${curVal}"
-                              oninput="updateReturnInvoiceItemQty('${key}', ${maxQ}, this.value)"
-                              class="w-20 px-2.5 py-1.5 rounded-xl jarir-card text-center font-black text-xs focus:outline-none" />
+                            <input type="number" min="0" max="${remQ}" value="${rawCur}" ${isItemLocked ? 'disabled' : ''}
+                              oninput="updateReturnInvoiceItemQty('${escAttr(key)}', ${remQ}, this.value)"
+                              class="w-20 px-2.5 py-1.5 rounded-xl jarir-card text-center font-black text-xs focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed" />
                           </div>
                         </div>
                       `;
                     }).join('')}
                   </div>
 
-                  <button type="button" onclick="addSelectedInvoiceItemsToReturnCart()" class="w-full py-3.5 rounded-2xl bg-orange-500 hover:bg-orange-400 text-white font-black text-xs sm:text-sm transition">
-                    + ${isAr ? 'إضافة الأصناف المحددة إلى فاتورة المرتجع' : 'Add Selected Items to Return Invoice'}
+                  <button type="button" ${isSourceLocked ? 'disabled' : ''} onclick="addSelectedInvoiceItemsToReturnCart()" class="w-full py-3.5 rounded-2xl bg-orange-500 hover:bg-orange-400 text-white font-black text-xs sm:text-sm transition disabled:opacity-40 disabled:cursor-not-allowed">
+                    ${isSourceLocked
+                      ? `🔒 ${isAr ? 'الفاتورة مقفلة — تم إرجاع جميع منتجاتها' : 'Invoice Locked — Fully Returned'}`
+                      : `+ ${isAr ? 'إضافة الأصناف المحددة إلى فاتورة المرتجع' : 'Add Selected Items to Return Invoice'}`
+                    }
                   </button>
                 `}
               </div>
@@ -9250,18 +9666,18 @@ function computeMarketersAccountingSummary() {
                     ${state.products.map((p) => `
                       <div class="p-3 rounded-2xl jarir-subtle flex flex-wrap items-center justify-between gap-3">
                         <div class="flex items-center gap-3 min-w-0 flex-1">
-                          <img src="${p.thumb}" alt="${p.nameAr}" class="w-12 h-12 rounded-xl object-cover border border-[#D4AF37]/30 shrink-0" />
+                          <img src="${escAttr(p.thumb)}" alt="${escAttr(p.nameAr)}" class="w-12 h-12 rounded-xl object-cover border border-[#D4AF37]/30 shrink-0" />
                           <div class="min-w-0">
-                            <div class="text-xs sm:text-sm font-black truncate">${isAr ? p.nameAr : p.nameEn}</div>
+                            <div class="text-xs sm:text-sm font-black truncate">${escAttr(isAr ? p.nameAr : p.nameEn)}</div>
                             <div class="text-[11px] jarir-accent-text font-bold">${formatYer(p.price, isAr)} • ${isAr ? 'المخزون الحالي:' : 'Stock:'} ${calcProductTotalStock(p.shades)}</div>
                           </div>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
-                          <select id="ret-shade-${p.id}" class="px-2.5 py-2 rounded-xl jarir-card text-xs font-bold focus:outline-none">
-                            ${p.shades.map((sh, idx) => `<option value="${idx}">${isAr ? sh.nameAr : sh.nameEn} (${sh.stock || 0})</option>`).join('')}
+                          <select id="ret-shade-${escAttr(p.id)}" class="px-2.5 py-2 rounded-xl jarir-card text-xs font-bold focus:outline-none">
+                            ${p.shades.map((sh, idx) => `<option value="${idx}">${escAttr(isAr ? sh.nameAr : sh.nameEn)} (${sh.stock || 0})</option>`).join('')}
                           </select>
-                          <input id="ret-qty-${p.id}" type="number" min="1" value="1" class="w-16 px-2 py-2 rounded-xl jarir-card text-center text-xs font-black focus:outline-none" />
-                          <button type="button" onclick="addProductToReturnCart('${p.id}')" class="px-3 py-2 rounded-xl bg-orange-500 hover:bg-orange-400 text-white text-xs font-black">
+                          <input id="ret-qty-${escAttr(p.id)}" type="number" min="1" value="1" class="w-16 px-2 py-2 rounded-xl jarir-card text-center text-xs font-black focus:outline-none" />
+                          <button type="button" onclick="addProductToReturnCart('${escAttr(p.id)}')" class="px-3 py-2 rounded-xl bg-orange-500 hover:bg-orange-400 text-white text-xs font-black">
                             + ${isAr ? 'إرجاع' : 'Return'}
                           </button>
                         </div>
@@ -9288,13 +9704,13 @@ function computeMarketersAccountingSummary() {
                 : state.returnCart.map((it) => `
                   <div class="p-3 rounded-2xl jarir-subtle flex items-center justify-between gap-2">
                     <div class="min-w-0 flex-1">
-                      <div class="text-xs sm:text-sm font-black truncate">${isAr ? it.nameAr : it.nameEn}</div>
-                      <div class="text-[11px] text-orange-400 font-bold">${isAr ? it.shadeAr : it.shadeEn} • ${formatYer(-(Number(it.price) || 0) * it.qty, isAr)}</div>
+                      <div class="text-xs sm:text-sm font-black truncate">${escAttr(isAr ? it.nameAr : it.nameEn)}</div>
+                      <div class="text-[11px] text-orange-400 font-bold">${escAttr(isAr ? it.shadeAr : it.shadeEn)} • ${formatYer(-(Number(it.price) || 0) * it.qty, isAr)}</div>
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0">
-                      <button type="button" onclick="updateReturnCartQty('${it.cartKey}', -1)" class="w-7 h-7 rounded-lg jarir-card font-black text-sm">−</button>
+                      <button type="button" onclick="updateReturnCartQty('${escAttr(it.cartKey)}', -1)" class="w-7 h-7 rounded-lg jarir-card font-black text-sm">−</button>
                       <span class="w-5 text-center text-xs font-black">${it.qty}</span>
-                      <button type="button" onclick="updateReturnCartQty('${it.cartKey}', 1)" class="w-7 h-7 rounded-lg bg-orange-500 text-white font-black text-sm">+</button>
+                      <button type="button" onclick="updateReturnCartQty('${escAttr(it.cartKey)}', 1)" class="w-7 h-7 rounded-lg bg-orange-500 text-white font-black text-sm">+</button>
                     </div>
                   </div>
                 `).join('')}
@@ -9326,8 +9742,7 @@ function computeMarketersAccountingSummary() {
         </div>
       `;
     }
-
-function renderFoodicsPosModule(isAr) {
+      function renderFoodicsPosModule(isAr) {
       const marketers = getPosMarketersList();
       const activeMarketer = getActivePosMarketerSelection();
       const safeText = (val) => (typeof escapeHtmlAttr === 'function'
@@ -9951,7 +10366,7 @@ function resolveSelectedInvoiceMarketer() {
       pushAppHistoryState(false);
     }
 
-    async function confirmAndSaveCustomerInvoice(event) {
+async function confirmAndSaveCustomerInvoice(event) {
       event.preventDefault();
       const isAr = state.lang === 'ar';
       if (state.cart.length === 0) return;
@@ -9971,7 +10386,59 @@ function resolveSelectedInvoiceMarketer() {
 
       const cashier = getCurrentCashierInfo(isAr);
       const resolvedCashierName = String(cashier?.name || (isAr ? 'الكاشير' : 'Cashier')).trim();
-      const marketer = resolveSelectedInvoiceMarketer();
+      const marketerRaw = resolveSelectedInvoiceMarketer() || {};
+      const marketerName = String(
+        marketerRaw.marketerName ||
+        marketerRaw.marketer_name ||
+        cashier?.marketerName ||
+        cashier?.marketer_name ||
+        ''
+      ).trim();
+
+      const marketersPool = (typeof getPosMarketersList === 'function'
+        ? getPosMarketersList()
+        : (Array.isArray(state?.posMarketers) ? state.posMarketers : [])) || [];
+      const matchedMarketer = marketersPool.find((m) =>
+        (marketerRaw.marketerId && String(m?.id) === String(marketerRaw.marketerId)) ||
+        (marketerName && String(m?.name || '').trim().toLowerCase() === marketerName.toLowerCase())
+      );
+
+      const parseRate = (val) => {
+        if (val === undefined || val === null || val === '') return NaN;
+        const n = Number(String(val).replace(/[^\d.-]/g, ''));
+        return Number.isFinite(n) ? n : NaN;
+      };
+
+      const candidateRates = [
+        parseRate(marketerRaw.marketerCommissionRate),
+        parseRate(marketerRaw.marketer_commission_rate),
+        parseRate(matchedMarketer?.commissionRate),
+        parseRate(matchedMarketer?.commission_rate),
+        parseRate(matchedMarketer?.posCommissionRate),
+        parseRate(cashier?.commissionRate),
+        parseRate(cashier?.commission_rate)
+      ].filter((n) => Number.isFinite(n) && n >= 0);
+
+      let resolvedRate = candidateRates.length > 0 ? candidateRates[0] : 0;
+      if (matchedMarketer) {
+        const poolRate = parseRate(matchedMarketer.commissionRate ?? matchedMarketer.commission_rate);
+        if (Number.isFinite(poolRate) && poolRate > 0 && resolvedRate !== poolRate) {
+          console.warn('Marketer commission rate mismatch corrected:', {
+            marketerName,
+            fromResolver: resolvedRate,
+            fromPool: poolRate
+          });
+          resolvedRate = poolRate;
+        }
+      }
+
+      const marketer = {
+        ...marketerRaw,
+        marketerId: marketerRaw.marketerId || matchedMarketer?.id || cashier?.marketerId || null,
+        marketerName,
+        marketerCommissionRate: resolvedRate
+      };
+
       const custName = (document.getElementById('inv-cust-name').value || '').trim();
       const custPhone = (document.getElementById('inv-cust-phone').value || '').trim();
       const custAddress = (document.getElementById('inv-cust-address').value || '').trim();
@@ -10062,8 +10529,7 @@ function resolveSelectedInvoiceMarketer() {
       renderActiveScreen();
       await saveInvoicePdfDirectlyByCustomerName(issuedInvoice, { openWhatsappAfter: false });
     }
-
-function renderFullscreenCustomerCheckout(invData) {
+    function renderFullscreenCustomerCheckout(invData) {
       const safeInvData = invData && typeof invData === 'object' ? invData : {};
       const isAr = state.lang === 'ar';
       const isManager = String(state?.currentUser?.role || '').trim().toLowerCase() === 'general_manager';
@@ -13554,15 +14020,35 @@ async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel')
         </div>
       `;
     }
-      function renderFinanceModule(isAr) {
-      const validOrders = state.orders.filter((o) => o.status !== 'cancelled');
+function renderFinanceModule(isAr) {
+      const isFinanceReturnOrder = (o) => {
+        if (!o) return false;
+        const invType = String(o.invoiceType || o.invoice_type || '').trim().toLowerCase();
+        const statusStr = String(o.status || '').trim().toLowerCase();
+        const idStr = String(o.id || '').trim().toUpperCase();
+        const totalNum = Number(o.totalYer ?? o.total_yer ?? o.subtotal ?? 0);
+        return Boolean(
+          o.isReturn === true ||
+          o.is_return === true ||
+          invType === 'return' ||
+          statusStr === 'returned' ||
+          idStr.startsWith('RET-') ||
+          totalNum < 0
+        );
+      };
+
+      const validOrders = (Array.isArray(state.orders) ? state.orders : []).filter((o) => {
+        const st = String(o?.status || '').trim().toLowerCase();
+        return st !== 'cancelled' && st !== 'canceled';
+      });
+
       const grossSalesYer = validOrders
-        .filter((o) => o.invoiceType !== 'return' && Number(o.totalYer) >= 0)
-        .reduce((s, o) => s + (Number(o.totalYer) || 0), 0);
+        .filter((o) => !isFinanceReturnOrder(o))
+        .reduce((s, o) => s + Math.abs(Number(o.totalYer ?? o.total_yer ?? o.subtotal ?? 0) || 0), 0);
 
       const returnsTotalYer = validOrders
-        .filter((o) => o.invoiceType === 'return' || Number(o.totalYer) < 0)
-        .reduce((s, o) => s + Math.abs(Number(o.totalYer) || 0), 0);
+        .filter((o) => isFinanceReturnOrder(o))
+        .reduce((s, o) => s + Math.abs(Number(o.totalYer ?? o.total_yer ?? o.subtotal ?? 0) || 0), 0);
 
       const netSalesYer = grossSalesYer - returnsTotalYer;
 
@@ -13596,7 +14082,7 @@ async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel')
         .filter((d) => normalizeDebtType(d.type) === 'creditor')
         .reduce((s, d) => s + calcDebtTotals(d).remainingAmount, 0);
 
-      const returnTransactions = state.orders.filter((o) => o.invoiceType === 'return' || Number(o.totalYer) < 0);
+      const returnTransactions = validOrders.filter((o) => isFinanceReturnOrder(o));
       const payoutsList = Array.isArray(state.marketerPayouts) ? state.marketerPayouts : [];
       const pendingPayoutsCount = payoutsList.filter((p) => normalizeMarketerPayoutStatus(p.status) === 'pending').length;
       const payrollRunsList = Array.isArray(state.payrollRuns) ? state.payrollRuns : [];
@@ -13791,7 +14277,7 @@ async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel')
         </div>
       `;
     }
-// =========================================================
+    // =========================================================
     // 10. الموارد البشرية (إضافة + صفحة تفاصيل مستقلة للتعديل والحذف)
     // =========================================================
     function resolveHrSupabaseClient() {
