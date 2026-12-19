@@ -12055,7 +12055,7 @@ let __invAutoSyncedOnOpen = false;
         </div>
       `;
     }
-        // =========================================================
+// =========================================================
     // 9. المالية والتقارير (إيرادات + مرتجعات + مصروفات + مشتريات + دائن ومدين)
     // =========================================================
     let financeActiveTab = 'overview';
@@ -12063,6 +12063,9 @@ let __invAutoSyncedOnOpen = false;
 
     if (!Array.isArray(state.purchases)) {
       state.purchases = [];
+    }
+    if (!Array.isArray(state.courierPayoutOrders)) {
+      state.courierPayoutOrders = [];
     }
 
     function getFinanceCloudClient() {
@@ -12139,7 +12142,586 @@ let __invAutoSyncedOnOpen = false;
       }
     }
 
-    async function saveSinglePurchaseToCloud(purObj) {
+    // جلب أوامر صرف المناديب من Supabase لمزامنتها مع قسم المالية
+async function hydrateCourierPayoutOrdersFromSupabase() {
+      const client = getFinanceCloudClient();
+      if (!client || typeof client.from !== 'function') return { ok: false, error: 'تعذر الاتصال بالنظام' };
+      try {
+        let res = await client
+          .from('courier_payout_orders')
+          .select('*')
+          .order('created_at', { ascending: false });
+
+        if (res && res.error) {
+          res = await client.from('courier_payout_orders').select('*');
+        }
+
+        const error = res && res.error ? res.error : null;
+        if (error) {
+          console.warn('Courier payout orders select warning:', error);
+          return { ok: false, error: error.message || 'خطأ في جلب أوامر صرف المناديب' };
+        }
+
+        const rawData = Array.isArray(res?.data)
+          ? res.data
+          : (Array.isArray(res?.data?.data) ? res.data.data : null);
+
+        if (Array.isArray(rawData)) {
+          const prevList = Array.isArray(state.courierPayoutOrders)
+            ? state.courierPayoutOrders
+            : (Array.isArray(window.courierPayoutOrders) ? window.courierPayoutOrders : []);
+
+          if (rawData.length === 0 && prevList.length > 0 && res?.success === false) {
+            return { ok: false, error: 'تعذر تأكيد بيانات أوامر الصرف' };
+          }
+
+          const normalized = rawData.map((row) => ({
+            ...row,
+            status: typeof normalizeCourierPayoutOrderStatus === 'function'
+              ? normalizeCourierPayoutOrderStatus(row.status)
+              : row.status,
+            total_amount: Number(row.total_amount) || 0,
+            expense_recorded: Boolean(row.expense_recorded)
+          }));
+
+          state.courierPayoutOrders = normalized;
+          window.courierPayoutOrders = normalized;
+          if (window.state && typeof window.state === 'object') {
+            window.state.courierPayoutOrders = normalized;
+          }
+          if (typeof persistAppState === 'function') persistAppState();
+        }
+        return { ok: true, count: (state.courierPayoutOrders || []).length };
+      } catch (e) {
+        console.warn('Courier payout orders fetch exception:', e);
+        return { ok: false, error: e?.message || 'خطأ في الاتصال' };
+      }
+    }
+        function normalizeCourierPayoutOrderStatus(rawStatus) {
+      const st = String(rawStatus || '').trim().toLowerCase();
+      if (['approved', 'finance_approved', 'معتمد'].includes(st)) return 'approved';
+      if (['paid', 'settled', 'completed', 'مصروف'].includes(st)) return 'paid';
+      if (['rejected', 'cancelled', 'canceled', 'مرفوض'].includes(st)) return 'rejected';
+      return 'pending_approval';
+    }
+
+    function formatCourierPayoutOrderBadge(status, isAr = state.lang === 'ar') {
+      const st = normalizeCourierPayoutOrderStatus(status);
+      if (st === 'approved') {
+        return {
+          text: isAr ? 'معتمد — بانتظار الصرف' : 'Approved — Awaiting Payout',
+          cls: 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+        };
+      }
+      if (st === 'paid') {
+        return {
+          text: isAr ? 'تم الصرف' : 'Paid',
+          cls: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+        };
+      }
+      if (st === 'rejected') {
+        return {
+          text: isAr ? 'مرفوض' : 'Rejected',
+          cls: 'bg-red-500/15 text-red-400 border border-red-500/30'
+        };
+      }
+      return {
+        text: isAr ? 'بانتظار اعتماد المدير المالي' : 'Pending Finance Manager',
+        cls: 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+      };
+    }
+
+    function canApproveCourierPayouts() {
+      const roleRaw = String(
+        state?.currentUser?.role ||
+        state?.user?.role ||
+        state?.role ||
+        ''
+      ).trim().toLowerCase();
+      if (!roleRaw) return true;
+      const allowed = [
+        'finance_manager', 'finance', 'cfo', 'accountant',
+        'general_manager', 'admin', 'owner',
+        'المدير المالي', 'المدير العام', 'مالية'
+      ];
+      return allowed.some((r) => roleRaw.includes(r));
+    }
+
+    async function recordCourierPayoutExpenseOnce(orderObj, paymentMethod, paymentRef, isAr = state.lang === 'ar') {
+      if (!orderObj) return { ok: false };
+      if (orderObj.expense_recorded === true) return { ok: true, skipped: true };
+
+      const client = getFinanceCloudClient();
+      const orderId = String(orderObj.id);
+      const expUuid = orderObj.expense_id || (typeof ensureUuid === 'function'
+        ? ensureUuid(`courier-payout-exp-${orderId}`)
+        : `courier-payout-exp-${orderId}`);
+
+      const amt = Math.max(0, Number(orderObj.total_amount) || 0);
+      const courierName = orderObj.courier_name || (isAr ? 'مندوب' : 'Courier');
+      const orderNo = orderObj.order_number || orderId;
+      const titleText = isAr
+        ? `صرف عمولة مندوب (${orderNo}) - ${courierName}`
+        : `Courier Payout (${orderNo}) - ${courierName}`;
+
+      if (!Array.isArray(state.operatingExpenses)) state.operatingExpenses = [];
+
+      const expObj = {
+        id: expUuid,
+        dbId: expUuid,
+        title: titleText,
+        expenseType: 'operational',
+        category: 'operational',
+        amount: amt,
+        paymentMethod: paymentMethod || (isAr ? 'تحويل مالي' : 'Transfer'),
+        date: new Date().toISOString().slice(0, 10),
+        note: paymentRef
+          ? (isAr ? `مرجع الصرف: ${paymentRef}` : `Ref: ${paymentRef}`)
+          : (isAr ? `أمر صرف مندوب رقم ${orderNo}` : `Courier payout ${orderNo}`),
+        notes: paymentRef || '',
+        subEntries: []
+      };
+
+      const existingIdx = state.operatingExpenses.findIndex((e) =>
+        typeof isSameRecordId === 'function' ? isSameRecordId(e, expUuid) : String(e.id) === String(expUuid)
+      );
+      if (existingIdx >= 0) {
+        state.operatingExpenses[existingIdx] = expObj;
+      } else {
+        state.operatingExpenses.unshift(expObj);
+      }
+
+      if (typeof saveSingleExpenseToCloud === 'function') {
+        await saveSingleExpenseToCloud(expObj);
+      }
+
+      if (client && typeof client.from === 'function') {
+        await client
+          .from('courier_payout_orders')
+          .update({
+            expense_recorded: true,
+            expense_id: String(expUuid),
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', orderId);
+      }
+
+      orderObj.expense_recorded = true;
+      orderObj.expense_id = String(expUuid);
+      return { ok: true };
+    }
+
+function openCourierPayoutModal(order, isAr = state.lang === 'ar') {
+      return new Promise((resolve) => {
+        const existing = document.getElementById('awsa-courier-payout-modal');
+        if (existing) existing.remove();
+
+        const esc = (v) => (typeof escapeHtmlAttr === 'function'
+          ? escapeHtmlAttr(String(v ?? ''))
+          : String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+        const fmtAmt = (val) => (typeof formatYer === 'function' ? formatYer(val, isAr) : `${Number(val || 0).toLocaleString()} ر.ي`);
+
+        const orderNo = order.payout_number || order.order_number || order.id;
+        const shipCount = Array.isArray(order.shipment_ids) ? order.shipment_ids.length : (Number(order.shipments_count) || 0);
+        const methods = [
+          { value: isAr ? 'تحويل بنكي' : 'Bank Transfer', label: isAr ? 'تحويل بنكي' : 'Bank Transfer', icon: '🏦' },
+          { value: isAr ? 'نقداً' : 'Cash', label: isAr ? 'نقداً' : 'Cash', icon: '💵' },
+          { value: isAr ? 'محفظة' : 'Wallet', label: isAr ? 'محفظة' : 'Wallet', icon: '📱' }
+        ];
+        let selectedMethod = methods[0].value;
+
+        const overlay = document.createElement('div');
+        overlay.id = 'awsa-courier-payout-modal';
+        overlay.className = 'fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm';
+        overlay.innerHTML = `
+          <div class="jarir-card w-full max-w-md rounded-3xl p-5 sm:p-6 space-y-4 border border-[#D4AF37]/40 shadow-2xl">
+            <div class="flex items-start justify-between gap-3 pb-3 border-b border-theme">
+              <div>
+                <span class="text-[10px] font-black jarir-accent-text uppercase tracking-wider">
+                  ${isAr ? 'تنفيذ صرف أمر مندوب' : 'COURIER PAYOUT DISBURSEMENT'}
+                </span>
+                <h3 class="text-base sm:text-lg font-black mt-0.5">${esc(orderNo)}</h3>
+              </div>
+              <button type="button" id="cp-close-btn" class="w-8 h-8 rounded-xl jarir-subtle font-black text-xs">✕</button>
+            </div>
+
+            <div class="grid grid-cols-3 gap-2 text-center">
+              <div class="p-3 rounded-2xl jarir-subtle">
+                <div class="text-[10px] text-muted font-bold">${isAr ? 'المندوب' : 'Courier'}</div>
+                <div class="text-xs font-black mt-0.5 truncate">${esc(order.courier_name || '—')}</div>
+              </div>
+              <div class="p-3 rounded-2xl jarir-subtle">
+                <div class="text-[10px] text-muted font-bold">${isAr ? 'الشحنات' : 'Shipments'}</div>
+                <div class="text-xs font-black mt-0.5">${shipCount}</div>
+              </div>
+              <div class="p-3 rounded-2xl jarir-subtle border border-[#D4AF37]/40">
+                <div class="text-[10px] text-muted font-bold">${isAr ? 'المبلغ' : 'Amount'}</div>
+                <div class="text-xs font-black jarir-accent-text mt-0.5">${fmtAmt(order.total_amount || 0)}</div>
+              </div>
+            </div>
+
+            <div class="space-y-2">
+              <label class="block text-xs font-extrabold">${isAr ? 'طريقة الصرف' : 'Payment Method'}</label>
+              <div class="grid grid-cols-3 gap-2" id="cp-methods-group">
+                ${methods.map((m, idx) => `
+                  <button type="button" data-method="${esc(m.value)}"
+                    class="cp-method-btn px-3 py-2.5 rounded-2xl text-xs font-black border transition flex items-center justify-center gap-1.5 ${idx === 0 ? 'jarir-primary-btn border-transparent' : 'jarir-subtle border-theme'}">
+                    <span>${m.icon}</span>
+                    <span>${esc(m.label)}</span>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <label for="cp-ref-input" class="block text-xs font-extrabold">
+                ${isAr ? 'رقم مرجع الحوالة أو الإيصال (اختياري)' : 'Reference / Receipt # (optional)'}
+              </label>
+              <input id="cp-ref-input" type="text"
+                placeholder="${isAr ? 'مثال: TRF-98432 أو اتركه فارغاً' : 'e.g. TRF-98432 or leave blank'}"
+                class="w-full px-4 py-2.5 rounded-2xl jarir-subtle border border-theme font-mono text-xs sm:text-sm font-bold focus:outline-none focus:border-[#D4AF37]" />
+            </div>
+
+            <div class="flex items-center justify-end gap-2 pt-2">
+              <button type="button" id="cp-cancel-btn" class="px-4 py-2.5 rounded-2xl jarir-subtle text-xs font-extrabold">
+                ${isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button type="button" id="cp-confirm-btn" class="px-5 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black">
+                💸 ${isAr ? 'تأكيد الصرف' : 'Confirm Payout'}
+              </button>
+            </div>
+          </div>
+        `;
+
+        document.body.appendChild(overlay);
+
+        const cleanup = (result) => {
+          overlay.remove();
+          resolve(result);
+        };
+
+        overlay.querySelectorAll('.cp-method-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            selectedMethod = btn.getAttribute('data-method') || selectedMethod;
+            overlay.querySelectorAll('.cp-method-btn').forEach((b) => {
+              const active = b === btn;
+              b.className = `cp-method-btn px-3 py-2.5 rounded-2xl text-xs font-black border transition flex items-center justify-center gap-1.5 ${active ? 'jarir-primary-btn border-transparent' : 'jarir-subtle border-theme'}`;
+            });
+          });
+        });
+
+        overlay.querySelector('#cp-close-btn').addEventListener('click', () => cleanup(null));
+        overlay.querySelector('#cp-cancel-btn').addEventListener('click', () => cleanup(null));
+        overlay.addEventListener('click', (e) => {
+          if (e.target === overlay) cleanup(null);
+        });
+        overlay.querySelector('#cp-confirm-btn').addEventListener('click', () => {
+          const refVal = (overlay.querySelector('#cp-ref-input')?.value || '').trim();
+          cleanup({ paymentMethod: selectedMethod, paymentRef: refVal });
+        });
+      });
+    }
+
+    async function handleFinanceCourierPayoutDecision(orderId, decision) {
+      const isAr = state.lang === 'ar';
+      if (!canApproveCourierPayouts()) {
+        if (typeof showToast === 'function') {
+          showToast(isAr ? 'اعتماد أوامر صرف المناديب متاح للمدير المالي فقط' : 'Finance Manager permission required', '⚠️');
+        }
+        return;
+      }
+
+      const list = Array.isArray(state.courierPayoutOrders) ? state.courierPayoutOrders : [];
+      const target = list.find((o) => String(o.id) === String(orderId));
+      if (!target) {
+        if (typeof showToast === 'function') showToast(isAr ? 'تعذر العثور على أمر الصرف' : 'Payout order not found', '⚠️');
+        return;
+      }
+
+      const client = getFinanceCloudClient();
+      if (!client || typeof client.from !== 'function') {
+        if (typeof showToast === 'function') showToast(isAr ? 'تعذر الاتصال بقاعدة البيانات' : 'Database unavailable', '⚠️');
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const approverName = String(
+        state?.currentUser?.nickname ||
+        state?.currentUser?.name ||
+        state?.currentUser?.fullName ||
+        (isAr ? 'المدير المالي' : 'Finance Manager')
+      ).trim();
+      const orderNo = target.payout_number || target.order_number || target.id;
+      const amtText = typeof formatYer === 'function' ? formatYer(target.total_amount || 0, isAr) : String(target.total_amount || 0);
+      const shipIds = Array.isArray(target.shipment_ids) ? target.shipment_ids : [];
+
+      if (decision === 'approve') {
+        const confirmed = typeof askActionConfirmation === 'function'
+          ? await askActionConfirmation({
+              type: 'edit',
+              title: isAr ? 'اعتماد أمر صرف المندوب (المدير المالي)' : 'Approve Courier Payout',
+              message: isAr ? `اعتماد أمر ${orderNo} للمندوب ${target.courier_name} بمبلغ ${amtText} وإرساله للتنفيذ؟` : `Approve ${orderNo} for ${amtText}?`,
+              meta: `${target.courier_name || ''} • ${amtText}`,
+              confirmText: isAr ? 'اعتماد' : 'Approve',
+              cancelText: isAr ? 'إلغاء' : 'Cancel'
+            })
+          : confirm(isAr ? `اعتماد أمر الصرف بمبلغ ${amtText}؟` : `Approve payout of ${amtText}?`);
+        if (!confirmed) return;
+
+        const { data, error } = await client
+          .from('courier_payout_orders')
+          .update({
+            status: 'approved',
+            approved_by: approverName,
+            approved_at: nowIso,
+            updated_at: nowIso
+          })
+          .eq('id', orderId)
+          .select()
+          .single();
+        if (error || !data) {
+          if (typeof showToast === 'function') showToast(isAr ? `تعذر اعتماد أمر الصرف: ${error?.message || 'تحقق من الصلاحيات'}` : 'Failed to approve', '⚠️');
+          return;
+        }
+        target.status = 'approved';
+        if (shipIds.length) {
+          await client.from('logistics_shipments').update({ payout_status: 'approved', updated_at: nowIso }).in('id', shipIds);
+        }
+        if (typeof showToast === 'function') showToast(isAr ? 'تم اعتماد أمر الصرف من المدير المالي وبانتظار التنفيذ' : 'Approved by Finance Manager', '✅');
+      } else if (decision === 'reject') {
+        const reason = prompt(isAr ? 'أدخل سبب رفض أمر الصرف (اختياري):' : 'Rejection reason (optional):');
+        if (reason === null) return;
+        const { data, error } = await client
+          .from('courier_payout_orders')
+          .update({
+            status: 'rejected',
+            rejection_reason: reason.trim() || null,
+            approved_by: approverName,
+            approved_at: nowIso,
+            updated_at: nowIso
+          })
+          .eq('id', orderId)
+          .select()
+          .single();
+        if (error || !data) {
+          if (typeof showToast === 'function') showToast(isAr ? `تعذر رفض أمر الصرف: ${error?.message || 'تحقق من الصلاحيات'}` : 'Failed to reject', '⚠️');
+          return;
+        }
+        target.status = 'rejected';
+        if (shipIds.length) {
+          await client
+            .from('logistics_shipments')
+            .update({ payout_status: 'unsettled', payout_order_id: null, updated_at: nowIso })
+            .in('id', shipIds);
+        }
+        if (typeof showToast === 'function') showToast(isAr ? 'تم رفض أمر الصرف وإعادة الشحنات لغير المسواة' : 'Rejected & unsettled shipments', 'ℹ️');
+      } else if (decision === 'pay') {
+        const modalRes = await openCourierPayoutModal(target, isAr);
+        if (!modalRes) return;
+        const paymentMethod = modalRes.paymentMethod || (isAr ? 'تحويل بنكي' : 'Bank Transfer');
+        const paymentRef = modalRes.paymentRef || '';
+
+        const { data, error } = await client
+          .from('courier_payout_orders')
+          .update({
+            status: 'paid',
+            payment_method: paymentMethod,
+            payment_reference: paymentRef || null,
+            paid_by: approverName,
+            paid_at: nowIso,
+            updated_at: nowIso
+          })
+          .eq('id', orderId)
+          .select()
+          .single();
+        if (error || !data) {
+          if (typeof showToast === 'function') showToast(isAr ? `تعذر تنفيذ الصرف: ${error?.message || 'تحقق من الصلاحيات'}` : 'Failed to pay', '⚠️');
+          return;
+        }
+        target.status = 'paid';
+        if (shipIds.length) {
+          await client
+            .from('logistics_shipments')
+            .update({ is_settled: true, settled_at: nowIso, payout_status: 'paid', updated_at: nowIso })
+            .in('id', shipIds);
+        }
+
+        await recordCourierPayoutExpenseOnce(target, paymentMethod, paymentRef, isAr);
+        if (typeof showToast === 'function') showToast(isAr ? 'تم تنفيذ الصرف وترحيله إلى التكاليف التشغيلية' : 'Paid & posted to expenses', '✅');
+      } else if (decision === 'reopen') {
+        const { data, error } = await client
+          .from('courier_payout_orders')
+          .update({
+            status: 'pending_approval',
+            approved_by: null,
+            approved_at: null,
+            rejection_reason: null,
+            updated_at: nowIso
+          })
+          .eq('id', orderId)
+          .select()
+          .single();
+        if (error || !data) {
+          if (typeof showToast === 'function') showToast(isAr ? `تعذرت إعادة الأمر للمراجعة: ${error?.message || 'تحقق من الصلاحيات'}` : 'Failed to reopen', '⚠️');
+          return;
+        }
+        target.status = 'pending_approval';
+        if (shipIds.length) {
+          await client.from('logistics_shipments').update({ payout_status: 'pending_approval', updated_at: nowIso }).in('id', shipIds);
+        }
+        if (typeof showToast === 'function') showToast(isAr ? 'تمت إعادة الأمر إلى بانتظار اعتماد المدير المالي' : 'Reopened for approval', 'ℹ️');
+      }
+
+      await hydrateCourierPayoutOrdersFromSupabase();
+      if (typeof loadLogisticsModuleData === 'function') {
+        await loadLogisticsModuleData();
+      }
+      if (typeof persistAppState === 'function') persistAppState();
+      if (typeof renderActiveScreen === 'function') renderActiveScreen();
+    }
+function renderFinanceCourierPayoutsTab(isAr = state.lang === 'ar') {
+      const escHtml = (v) => (typeof escapeHtmlAttr === 'function'
+        ? escapeHtmlAttr(String(v ?? ''))
+        : String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+      const fmtAmt = (val) => (typeof formatYer === 'function' ? formatYer(val, isAr) : String(val));
+
+      const rawOrders = Array.isArray(state.courierPayoutOrders) && state.courierPayoutOrders.length
+        ? state.courierPayoutOrders
+        : (Array.isArray(window.courierPayoutOrders) && window.courierPayoutOrders.length
+          ? window.courierPayoutOrders
+          : (Array.isArray(window.state?.courierPayoutOrders) ? window.state.courierPayoutOrders : []));
+
+      if (rawOrders.length && (!Array.isArray(state.courierPayoutOrders) || !state.courierPayoutOrders.length)) {
+        state.courierPayoutOrders = rawOrders;
+      }
+
+      if (!rawOrders.length && typeof hydrateCourierPayoutOrdersFromSupabase === 'function' && !window.__awsaFinancePayoutHydrating) {
+        window.__awsaFinancePayoutHydrating = true;
+        Promise.resolve(hydrateCourierPayoutOrdersFromSupabase())
+          .then((res) => {
+            if (res && res.ok && Array.isArray(state.courierPayoutOrders) && state.courierPayoutOrders.length) {
+              if (typeof renderActiveScreen === 'function') renderActiveScreen();
+            }
+          })
+          .finally(() => {
+            setTimeout(() => { window.__awsaFinancePayoutHydrating = false; }, 1200);
+          });
+      }
+
+      const orders = Array.isArray(state.courierPayoutOrders) ? state.courierPayoutOrders : [];
+      const pendingOrders = orders.filter((o) => normalizeCourierPayoutOrderStatus(o.status) === 'pending_approval');
+      const approvedOrders = orders.filter((o) => normalizeCourierPayoutOrderStatus(o.status) === 'approved');
+      const paidOrders = orders.filter((o) => normalizeCourierPayoutOrderStatus(o.status) === 'paid');
+      const rejectedOrders = orders.filter((o) => normalizeCourierPayoutOrderStatus(o.status) === 'rejected');
+      const pendingSum = pendingOrders.reduce((s, o) => s + (Number(o.total_amount) || 0), 0);
+      const paidSum = paidOrders.reduce((s, o) => s + (Number(o.total_amount) || 0), 0);
+
+      return `
+        <div class="jarir-card rounded-3xl p-4 sm:p-6 space-y-4 border border-theme">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 class="text-sm sm:text-base font-black">${isAr ? 'أوامر صرف المناديب (اعتماد وصرف المالية)' : 'Courier Payout Orders (Finance Approval & Payout)'}</h3>
+              <p class="text-[11px] text-muted font-bold">${isAr ? 'الطلبات الواردة من اللوجستية: اعتماد المالية ثم الصرف وترحيله مرة واحدة إلى التكاليف التشغيلية' : 'Orders from Logistics: approve in Finance, pay, and post once to operating expenses'}</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs font-black">
+              <span class="px-3 py-1.5 rounded-2xl bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                ${isAr ? 'بانتظار الاعتماد:' : 'Pending:'} ${fmtAmt(pendingSum)} (${pendingOrders.length})
+              </span>
+              <span class="px-3 py-1.5 rounded-2xl bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                ${isAr ? 'معتمد:' : 'Approved:'} ${approvedOrders.length}
+              </span>
+              <span class="px-3 py-1.5 rounded-2xl bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                ${isAr ? 'مصروف:' : 'Paid:'} ${fmtAmt(paidSum)} (${paidOrders.length})
+              </span>
+              ${rejectedOrders.length ? `
+                <span class="px-3 py-1.5 rounded-2xl bg-red-500/15 text-red-400 border border-red-500/30">
+                  ${isAr ? 'مرفوض / معاد:' : 'Rejected:'} ${rejectedOrders.length}
+                </span>
+              ` : ''}
+            </div>
+          </div>
+
+          ${orders.length === 0 ? `
+            <div class="py-8 text-center text-xs text-muted font-bold">
+              ${window.__awsaFinancePayoutHydrating
+                ? (isAr ? 'جاري جلب أوامر صرف المناديب من قاعدة البيانات...' : 'Loading courier payout orders...')
+                : (isAr ? 'لا توجد أوامر صرف مناديب واردة من اللوجستية حالياً' : 'No courier payout orders received yet')}
+            </div>
+          ` : `
+            <div class="overflow-x-auto">
+              <table class="w-full text-start border-collapse">
+                <thead>
+                  <tr class="border-b border-theme text-[11px] text-muted font-extrabold">
+                    <th class="py-2.5 px-3 text-start">${isAr ? 'رقم الأمر' : 'Order #'}</th>
+                    <th class="py-2.5 px-3 text-start">${isAr ? 'المندوب' : 'Courier'}</th>
+                    <th class="py-2.5 px-3 text-start">${isAr ? 'الشحنات' : 'Shipments'}</th>
+                    <th class="py-2.5 px-3 text-start">${isAr ? 'المبلغ' : 'Amount'}</th>
+                    <th class="py-2.5 px-3 text-start">${isAr ? 'الحالة' : 'Status'}</th>
+                    <th class="py-2.5 px-3 text-end">${isAr ? 'الإجراء' : 'Action'}</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-theme/50 text-xs">
+                  ${orders.map((o) => {
+                    const st = normalizeCourierPayoutOrderStatus(o.status);
+                    const badge = formatCourierPayoutOrderBadge(st, isAr);
+                    const shipCount = Array.isArray(o.shipment_ids) ? o.shipment_ids.length : (Number(o.shipments_count) || 0);
+                    const orderNumber = o.payout_number || o.order_number || o.id;
+                    return `
+                      <tr class="hover:bg-white/[0.02] transition">
+                        <td class="py-3 px-3 font-mono font-black">${escHtml(orderNumber)}</td>
+                        <td class="py-3 px-3 font-black">${escHtml(o.courier_name || '—')}</td>
+                        <td class="py-3 px-3 font-bold">${shipCount} ${isAr ? 'شحنة' : 'shipments'}</td>
+                        <td class="py-3 px-3 font-black jarir-accent-text">${fmtAmt(o.total_amount || 0)}</td>
+                        <td class="py-3 px-3">
+                          <span class="inline-flex items-center px-2.5 py-1 rounded-xl text-[11px] font-black ${badge.cls}">
+                            ${badge.text}
+                          </span>
+                          ${o.approved_by ? `<div class="text-[10px] text-muted mt-0.5">${isAr ? 'بواسطة:' : 'By:'} ${escHtml(o.approved_by)}</div>` : ''}
+                          ${o.rejection_reason ? `<div class="text-[10px] text-red-400 mt-0.5">${escHtml(o.rejection_reason)}</div>` : ''}
+                        </td>
+                        <td class="py-3 px-3 text-end whitespace-nowrap">
+                          ${st === 'pending_approval' ? `
+                            <div class="inline-flex items-center justify-end gap-1.5">
+                              <button type="button" onclick="handleFinanceCourierPayoutDecision('${escHtml(o.id)}', 'approve')"
+                                class="jarir-primary-btn px-3 py-1.5 rounded-xl text-[11px] font-black">
+                                ✓ ${isAr ? 'اعتماد المالية' : 'Approve'}
+                              </button>
+                              <button type="button" onclick="handleFinanceCourierPayoutDecision('${escHtml(o.id)}', 'reject')"
+                                class="px-2.5 py-1.5 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 hover:bg-red-500/25 text-[11px] font-black">
+                                ✕ ${isAr ? 'رفض' : 'Reject'}
+                              </button>
+                            </div>
+                          ` : st === 'approved' ? `
+                            <div class="inline-flex items-center justify-end gap-1.5">
+                              <button type="button" onclick="handleFinanceCourierPayoutDecision('${escHtml(o.id)}', 'pay')"
+                                class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 text-[11px] font-black">
+                                💸 ${isAr ? 'تنفيذ الصرف' : 'Pay'}
+                              </button>
+                              <button type="button" onclick="handleFinanceCourierPayoutDecision('${escHtml(o.id)}', 'reopen')"
+                                class="px-2.5 py-1.5 rounded-xl jarir-subtle border border-theme text-[11px] font-black">
+                                ↺ ${isAr ? 'إلغاء' : 'Reopen'}
+                              </button>
+                            </div>
+                          ` : st === 'rejected' ? `
+                            <button type="button" onclick="handleFinanceCourierPayoutDecision('${escHtml(o.id)}', 'reopen')"
+                              class="px-2.5 py-1.5 rounded-xl jarir-subtle border border-theme hover:border-[#D4AF37] text-[11px] font-black">
+                              ↺ ${isAr ? 'إعادة للمراجعة' : 'Reopen'}
+                            </button>
+                          ` : `
+                            <span class="text-[11px] text-muted font-bold">${o.payment_reference ? escHtml(o.payment_reference) : (isAr ? 'مغلق' : 'Closed')}</span>
+                          `}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+        </div>
+      `;
+    }
+        async function saveSinglePurchaseToCloud(purObj) {
       const client = getFinanceCloudClient();
       if (!client || typeof client.from !== 'function' || !purObj) return { ok: false, error: 'تعذر الاتصال بالنظام' };
       try {
@@ -12339,7 +12921,7 @@ let __invAutoSyncedOnOpen = false;
       pushAppHistoryState(false);
     }
 
-function calcDebtTotals(debtObj) {
+    function calcDebtTotals(debtObj) {
       const originalAmount = Number(debtObj.amount ?? debtObj.total_amount) || 0;
       const subs = Array.isArray(debtObj.subEntries) ? debtObj.subEntries : [];
       const subsTotal = subs.reduce((s, x) => s + (Number(x.amount) || 0), 0);
@@ -12360,6 +12942,7 @@ function calcDebtTotals(debtObj) {
         settled: remainingAmount <= 0 && originalAmount > 0
       };
     }
+
     function openFinanceDetailModal(kind, id) {
       state.activeFinanceDetail = { kind, id };
       state.financeEditingMode = false;
@@ -12542,7 +13125,7 @@ function calcDebtTotals(debtObj) {
       }
     }
 
-async function addDebtSubEntry(event) {
+    async function addDebtSubEntry(event) {
       event.preventDefault();
       const isAr = state.lang === 'ar';
       const detail = state.activeFinanceDetail;
@@ -12592,7 +13175,7 @@ async function addDebtSubEntry(event) {
       showToast(isAr ? 'تمت إضافة الدفعة وتحديث المتبقي بنجاح' : 'Payment added & balance updated', '✅');
     }
 
-async function removeDebtSubEntry(subId) {
+    async function removeDebtSubEntry(subId) {
       const isAr = state.lang === 'ar';
       const detail = state.activeFinanceDetail;
       if (!detail || detail.kind !== 'debt') return;
@@ -12718,7 +13301,7 @@ async function removeDebtSubEntry(subId) {
       }
     }
 
-function renderFinanceDetailModal() {
+    function renderFinanceDetailModal() {
       const isAr = state.lang === 'ar';
       const detail = state.activeFinanceDetail;
       if (!detail) return;
@@ -13063,6 +13646,7 @@ function renderFinanceDetailModal() {
         `;
       }
     }
+
     function renderFinanceEntryModal() {
       const isAr = state.lang === 'ar';
       const isPurchase = financeModalKind === 'purchase';
@@ -13349,8 +13933,24 @@ async function refreshFinanceDataFromSource(btnEl = null) {
           await loadMarketersFromCloud();
         }
         if (typeof hydrateFromSupabase === 'function') {
-          await hydrateFromSupabase({ forceRender: true });
-        } else if (typeof renderActiveScreen === 'function') {
+          await hydrateFromSupabase({ forceRender: false });
+        }
+
+        // جلب أوامر صرف المناديب بعد المزامنة العامة حتى لا تُمسح أو تُستبدل
+        const prevPayoutOrders = Array.isArray(state.courierPayoutOrders)
+          ? [...state.courierPayoutOrders]
+          : (Array.isArray(window.courierPayoutOrders) ? [...window.courierPayoutOrders] : []);
+
+        const poRes = await hydrateCourierPayoutOrdersFromSupabase();
+        if ((!poRes || !poRes.ok) && prevPayoutOrders.length > 0 && (!Array.isArray(state.courierPayoutOrders) || state.courierPayoutOrders.length === 0)) {
+          state.courierPayoutOrders = prevPayoutOrders;
+        }
+        window.courierPayoutOrders = Array.isArray(state.courierPayoutOrders) ? state.courierPayoutOrders : [];
+        if (typeof persistAppState === 'function') {
+          persistAppState();
+        }
+
+        if (typeof renderActiveScreen === 'function') {
           renderActiveScreen();
         }
 
@@ -13376,8 +13976,7 @@ async function refreshFinanceDataFromSource(btnEl = null) {
         }
       }
     }
-
-function normalizeMarketerPayoutStatus(rawStatus) {
+        function normalizeMarketerPayoutStatus(rawStatus) {
       const val = String(rawStatus ?? '').trim().toLowerCase();
       if (!val || val === 'pending' || val === 'awaiting' || val === 'waiting' || val === 'reopened') {
         return 'pending';
@@ -13390,7 +13989,8 @@ function normalizeMarketerPayoutStatus(rawStatus) {
       }
       return 'pending';
     }
-        function formatMarketerPayoutStatusBadge(status, isAr = state.lang === 'ar') {
+
+    function formatMarketerPayoutStatusBadge(status, isAr = state.lang === 'ar') {
       const st = normalizeMarketerPayoutStatus(status);
       if (st === 'pending') {
         return {
@@ -13410,7 +14010,7 @@ function normalizeMarketerPayoutStatus(rawStatus) {
       };
     }
 
-async function syncMarketerPayoutApprovalToCloud(payoutObj) {
+    async function syncMarketerPayoutApprovalToCloud(payoutObj) {
       const client = typeof getFinanceCloudClient === 'function'
         ? getFinanceCloudClient()
         : (typeof resolveAwsaSupabaseClient === 'function' ? resolveAwsaSupabaseClient() : null);
@@ -13454,6 +14054,7 @@ async function syncMarketerPayoutApprovalToCloud(payoutObj) {
       }
       return { ok: true, data };
     }
+
     async function createMarketerPayoutExpenseEntry(payoutObj, isAr = state.lang === 'ar') {
       if (!payoutObj) return;
       if (!Array.isArray(state.operatingExpenses)) state.operatingExpenses = [];
@@ -13496,7 +14097,7 @@ async function syncMarketerPayoutApprovalToCloud(payoutObj) {
       }
     }
 
-async function handleFinanceMarketerPayoutDecision(payoutId, decision) {
+    async function handleFinanceMarketerPayoutDecision(payoutId, decision) {
       const isAr = state.lang === 'ar';
       const payouts = Array.isArray(state.marketerPayouts) ? state.marketerPayouts : [];
       const target = payouts.find((p) => String(p.id) === String(payoutId));
@@ -13609,7 +14210,8 @@ async function handleFinanceMarketerPayoutDecision(payoutId, decision) {
         );
       }
     }
-function renderFinanceMarketerPayoutsTab(isAr = state.lang === 'ar') {
+
+    function renderFinanceMarketerPayoutsTab(isAr = state.lang === 'ar') {
       const escHtml = (v) => (typeof escapeHtmlAttr === 'function'
         ? escapeHtmlAttr(String(v ?? ''))
         : String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
@@ -13703,7 +14305,8 @@ function renderFinanceMarketerPayoutsTab(isAr = state.lang === 'ar') {
         </div>
       `;
     }
-async function approvePayrollRunFromFinance(salaryMonth) {
+
+    async function approvePayrollRunFromFinance(salaryMonth) {
       const isAr = state.lang === 'ar';
       if (!Array.isArray(state.payrollRuns)) state.payrollRuns = [];
       const run = state.payrollRuns.find((r) => r.salary_month === salaryMonth);
@@ -13838,7 +14441,8 @@ async function approvePayrollRunFromFinance(salaryMonth) {
         '✅'
       );
     }
-async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel') {
+
+    async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel') {
       const isAr = state.lang === 'ar';
       const isDelete = mode === 'delete';
       if (!Array.isArray(state.payrollRuns)) state.payrollRuns = [];
@@ -13881,7 +14485,6 @@ async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel')
         (e) => String(e.id) !== String(expUuid) && String(e.dbId) !== String(expUuid)
       );
 
-      // إزالة أي مصروف مرتبط بـ dbId أو شهر المسير احتياطاً لمنع بقاء أثر مالي بعد الإلغاء أو الحذف
       state.operatingExpenses = state.operatingExpenses.filter(
         (e) => !(e && (e.expenseType === 'salaries' || e.category === 'salaries') && String(e.title || '').includes(monthLabel))
       );
@@ -13949,6 +14552,7 @@ async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel')
         '🗑️'
       );
     }
+
     function renderFinancePayrollRequestsTab(isAr) {
       const runs = Array.isArray(state.payrollRuns)
         ? [...state.payrollRuns].sort((a, b) => String(b.salary_month || '').localeCompare(String(a.salary_month || '')))
@@ -13958,7 +14562,7 @@ async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel')
         <div class="jarir-card rounded-3xl p-4 sm:p-6 space-y-3">
           <div>
             <h3 class="text-sm sm:text-base font-black">${isAr ? 'طلبات صرف الرواتب (الموارد البشرية ↔ المالية)' : 'Payroll Disbursement Requests'}</h3>
-            <p class="text-[11px] text-muted font-bold mt-0.5">${isAr ? 'الطلبات المرسلة من الموارد البشرية لا تُخصم إلا بعد الضغط على صرف، وإذا تم الإلغاء لا تُسجَّل في المصروفات' : 'Requests from HR are deducted only after clicking Pay; cancelling skips expenses'}</p>
+            <p class="text-[11px] text-muted font-bold mt-0.5">${isAr ? 'الطلبات المرسلة من الموارد البشرية لا تُخصم إلا بعد الضغط على صرف، وإذا تم الإلغاء لا تُسجَّل في المصروفات' : 'Requests from HR are deducted only after clicking Pay; cancelling skips expenses'}</p>
           </div>
           ${runs.length === 0 ? `
             <div class="py-8 text-center text-xs text-muted font-bold">${isAr ? 'لا توجد طلبات صرف رواتب حالياً' : 'No payroll requests yet'}</div>
@@ -14020,7 +14624,8 @@ async function cancelOrDeletePayrollRunFromFinance(salaryMonth, mode = 'cancel')
         </div>
       `;
     }
-function renderFinanceModule(isAr) {
+
+    function renderFinanceModule(isAr) {
       const isFinanceReturnOrder = (o) => {
         if (!o) return false;
         const invType = String(o.invoiceType || o.invoice_type || '').trim().toLowerCase();
@@ -14088,6 +14693,10 @@ function renderFinanceModule(isAr) {
       const payrollRunsList = Array.isArray(state.payrollRuns) ? state.payrollRuns : [];
       const pendingPayrollRunsCount = payrollRunsList.filter(
         (r) => !(r.status === 'paid' || r.status === 'completed' || r.finance_status === 'completed' || r.is_locked)
+      ).length;
+      const courierPayoutOrdersList = Array.isArray(state.courierPayoutOrders) ? state.courierPayoutOrders : [];
+      const pendingCourierPayoutsCount = courierPayoutOrdersList.filter(
+        (o) => normalizeCourierPayoutOrderStatus(o.status) === 'pending_approval'
       ).length;
 
       return `
@@ -14162,6 +14771,7 @@ function renderFinanceModule(isAr) {
             <button type="button" onclick="switchFinanceTab('debts')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'debts' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'المدينون والدائنون' : 'Debtors & Creditors'}</button>
             <button type="button" onclick="switchFinanceTab('payroll_requests')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'payroll_requests' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'طلبات صرف الرواتب' : 'Payroll Requests'} (${pendingPayrollRunsCount})</button>
             <button type="button" onclick="switchFinanceTab('marketer_payouts')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'marketer_payouts' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'عمولات المسوّقات' : 'Marketer Payouts'} (${pendingPayoutsCount})</button>
+            <button type="button" onclick="switchFinanceTab('courier_payouts')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'courier_payouts' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'أوامر صرف المناديب' : 'Courier Payouts'} (${pendingCourierPayoutsCount})</button>
           </div>
 
           ${financeActiveTab === 'overview' ? `
@@ -14273,11 +14883,11 @@ function renderFinanceModule(isAr) {
                 `;
               }).join('')}
             </div>
-          ` : financeActiveTab === 'payroll_requests' ? renderFinancePayrollRequestsTab(isAr) : renderFinanceMarketerPayoutsTab(isAr)}
+          ` : financeActiveTab === 'payroll_requests' ? renderFinancePayrollRequestsTab(isAr) : financeActiveTab === 'courier_payouts' ? renderFinanceCourierPayoutsTab(isAr) : renderFinanceMarketerPayoutsTab(isAr)}
         </div>
       `;
     }
-    // =========================================================
+        // =========================================================
     // 10. الموارد البشرية (إضافة + صفحة تفاصيل مستقلة للتعديل والحذف)
     // =========================================================
     function resolveHrSupabaseClient() {
@@ -18143,7 +18753,14 @@ function openAssignCourierModal(orderId) {
     ? Number(parsedPayout.toFixed(2))
     : calculateCourierCommissionAmount(orderTotal, defaultType, defaultRate);
 
-  const selectedCourierId = existingShip?.courier_id ?? order.courier_id ?? '';
+  const selectedCourierId = String(existingShip?.courier_id ?? order.courier_id ?? '');
+  const selectedCourierObj = couriers.find((c) => String(c.id) === selectedCourierId);
+  const selectedCourierLabel = selectedCourierObj
+    ? selectedCourierObj.name
+    : (couriers.length ? '-- اختر المندوب --' : '-- لا يوجد مناديب مسجلون --');
+
+  const commTypeLabel = defaultType === 'fixed' ? 'مبلغ ثابت (ر.ي)' : 'نسبة مئوية (%)';
+
   const hasSavedCod =
     existingShip?.cod_amount !== undefined &&
     existingShip?.cod_amount !== null &&
@@ -18156,73 +18773,126 @@ function openAssignCourierModal(orderId) {
 
   closeAssignCourierModal();
 
-  const optionsHtml = couriers.length
+  window.__awsaAssignModalData = {
+    orderTotal,
+    couriers: couriers.map((c) => ({ id: String(c.id), name: String(c.name || '') })),
+    commTypes: [
+      { value: 'percentage', label: 'نسبة مئوية (%)' },
+      { value: 'fixed', label: 'مبلغ ثابت (ر.ي)' }
+    ]
+  };
+
+  window.awsaToggleAssignMenu = function (kind, event) {
+    if (event) event.stopPropagation();
+    const courierMenu = document.getElementById('awsa-courier-menu');
+    const typeMenu = document.getElementById('awsa-comm-type-menu');
+    const targetMenu = kind === 'courier' ? courierMenu : typeMenu;
+    const otherMenu = kind === 'courier' ? typeMenu : courierMenu;
+    if (otherMenu) otherMenu.style.display = 'none';
+    if (!targetMenu) return;
+    targetMenu.style.display = targetMenu.style.display === 'block' ? 'none' : 'block';
+  };
+
+  window.awsaSelectCourierOption = function (id, name, event) {
+    if (event) event.stopPropagation();
+    const inp = document.getElementById('log-assign-courier-id');
+    const lbl = document.getElementById('log-assign-courier-label');
+    const menu = document.getElementById('awsa-courier-menu');
+    if (inp) inp.value = id;
+    if (lbl) lbl.textContent = name;
+    if (menu) menu.style.display = 'none';
+  };
+
+  window.awsaSelectCommTypeOption = function (value, label, event) {
+    if (event) event.stopPropagation();
+    const inp = document.getElementById('log-assign-comm-type');
+    const lbl = document.getElementById('log-assign-comm-type-label');
+    const menu = document.getElementById('awsa-comm-type-menu');
+    if (inp) inp.value = value;
+    if (lbl) lbl.textContent = label;
+    if (menu) menu.style.display = 'none';
+    if (typeof recalcAssignModalPayout === 'function') {
+      recalcAssignModalPayout(window.__awsaAssignModalData?.orderTotal || 0);
+    }
+  };
+
+  const courierItemsHtml = couriers.length
     ? couriers
         .map((c) => {
-          const sel = String(selectedCourierId) === String(c.id) ? ' selected' : '';
-          const phoneAttr = c.phone ? ' data-phone="' + escapeLogisticsHtml(c.phone) + '"' : '';
-          return (
-            '<option value="' +
-            escapeLogisticsHtml(c.id) +
-            '"' +
-            phoneAttr +
-            sel +
-            '>' +
-            escapeLogisticsHtml(c.name) +
-            '</option>'
-          );
+          const safeId = String(c.id).replace(/'/g, "\\'");
+          const safeName = String(c.name || '').replace(/'/g, "\\'");
+          const active = String(c.id) === selectedCourierId;
+          return `<button type="button" onclick="awsaSelectCourierOption('${safeId}','${safeName}',event)" style="width:100%;text-align:right;padding:10px 12px;border:0;border-radius:8px;cursor:pointer;font-size:13px;font-weight:700;background:${active ? 'rgba(212,175,55,0.2)' : 'transparent'};color:${active ? '#D4AF37' : 'var(--log-text, #fff)'};">${escapeLogisticsHtml(c.name)}</button>`;
         })
         .join('')
-    : '<option value="">-- لا يوجد مناديب مسجلون --</option>';
+    : `<div style="padding:10px 12px;font-size:12px;color:var(--log-muted, #94a3b8);">-- لا يوجد مناديب مسجلون --</div>`;
+
+  const commTypeItemsHtml = [
+    { value: 'percentage', label: 'نسبة مئوية (%)' },
+    { value: 'fixed', label: 'مبلغ ثابت (ر.ي)' }
+  ]
+    .map((item) => {
+      const active = item.value === defaultType;
+      return `<button type="button" onclick="awsaSelectCommTypeOption('${item.value}','${item.label}',event)" style="width:100%;text-align:right;padding:10px 12px;border:0;border-radius:8px;cursor:pointer;font-size:13px;font-weight:700;background:${active ? 'rgba(212,175,55,0.2)' : 'transparent'};color:${active ? '#D4AF37' : 'var(--log-text, #fff)'};">${item.label}</button>`;
+    })
+    .join('');
 
   const modalHtml = `
     <div id="awsa-logistics-assign-modal" dir="rtl" onclick="if(event.target===this)closeAssignCourierModal()" style="position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px;">
-      <div class="jarir-card" onclick="event.stopPropagation()" style="background:#141417;color:#fff;border:1px solid rgba(212,175,55,0.4);border-radius:18px;max-width:500px;width:100%;padding:22px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(255,255,255,0.1);padding-bottom:12px;margin-bottom:16px;">
+      <div class="jarir-card" onclick="(function(e){e.stopPropagation();var m1=document.getElementById('awsa-courier-menu');var m2=document.getElementById('awsa-comm-type-menu');if(m1)m1.style.display='none';if(m2)m2.style.display='none';})(event)" style="background:var(--log-dropdown-bg, #141417);color:var(--log-text, #fff);border:1px solid rgba(212,175,55,0.45);border-radius:18px;max-width:500px;width:100%;padding:22px;box-shadow:0 24px 60px rgba(0,0,0,0.45);">
+        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--log-border, rgba(255,255,255,0.1));padding-bottom:12px;margin-bottom:16px;">
           <div>
-            <h3 style="margin:0;font-size:17px;font-weight:800;color:#D4AF37;">إسناد طلب وتوليد بوليصة</h3>
-            <p style="margin:4px 0 0;font-size:12px;color:#cbd5e1;">الطلب #${escapeLogisticsHtml(order.order_number || order.id)} • الإجمالي: ${orderTotal.toLocaleString()} ر.ي</p>
+            <h3 style="margin:0;font-size:17px;font-weight:800;color:var(--log-gold, #D4AF37);">إسناد طلب وتوليد بوليصة</h3>
+            <p style="margin:4px 0 0;font-size:12px;color:var(--log-muted, #cbd5e1);">الطلب #${escapeLogisticsHtml(order.order_number || order.id)} • الإجمالي: ${orderTotal.toLocaleString()} ر.ي</p>
           </div>
-          <button type="button" onclick="closeAssignCourierModal()" style="background:rgba(255,255,255,0.08);color:#fff;border:none;width:32px;height:32px;border-radius:8px;cursor:pointer;">✕</button>
+          <button type="button" onclick="closeAssignCourierModal()" style="background:var(--log-surface-2, rgba(255,255,255,0.08));color:var(--log-text, #fff);border:1px solid var(--log-border, rgba(255,255,255,0.12));width:32px;height:32px;border-radius:8px;cursor:pointer;font-weight:800;">✕</button>
         </div>
 
         <div style="display:flex;flex-direction:column;gap:12px;">
-          <div>
-            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:#e2e8f0;">المندوب</label>
-            <select id="log-assign-courier-id" style="width:100%;padding:10px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;">
-              <option value="">-- اختر المندوب --</option>
-              ${optionsHtml}
-            </select>
-          </div>
-
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-            <div>
-              <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:#e2e8f0;">نوع العمولة</label>
-              <select id="log-assign-comm-type" onchange="recalcAssignModalPayout(${orderTotal})" style="width:100%;padding:10px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;">
-                <option value="percentage"${defaultType === 'percentage' ? ' selected' : ''}>نسبة مئوية (%)</option>
-                <option value="fixed"${defaultType === 'fixed' ? ' selected' : ''}>مبلغ ثابت (ر.ي)</option>
-              </select>
-            </div>
-            <div>
-              <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:#e2e8f0;">قيمة العمولة</label>
-              <input type="number" step="0.01" id="log-assign-comm-rate" value="${Number(defaultRate)}" oninput="recalcAssignModalPayout(${orderTotal})" style="width:100%;padding:10px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;" />
+          <div style="position:relative;">
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:var(--log-text, #e2e8f0);">المندوب</label>
+            <input type="hidden" id="log-assign-courier-id" value="${escapeLogisticsHtml(selectedCourierId)}" />
+            <button type="button" onclick="awsaToggleAssignMenu('courier', event)" style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:10px;border:1px solid rgba(212,175,55,0.45);background:var(--log-surface-2, #0b0b0d);color:var(--log-text, #fff);font-size:13px;font-weight:700;cursor:pointer;text-align:right;">
+              <span id="log-assign-courier-label">${escapeLogisticsHtml(selectedCourierLabel)}</span>
+              <span style="color:var(--log-gold, #D4AF37);">▾</span>
+            </button>
+            <div id="awsa-courier-menu" style="display:none;position:absolute;top:100%;left:0;right:0;margin-top:6px;z-index:100000;background:var(--log-dropdown-bg, #141417);border:1px solid rgba(212,175,55,0.5);border-radius:12px;padding:6px;max-height:220px;overflow-y:auto;box-shadow:0 16px 36px rgba(0,0,0,0.45);">
+              ${courierItemsHtml}
             </div>
           </div>
 
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-            <div>
-              <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:#D4AF37;">مستحق المندوب (ر.ي)</label>
-              <input type="number" step="0.01" id="log-assign-payout" value="${Number(initialPayout) || 0}" style="width:100%;padding:10px;border-radius:10px;border:1px solid #D4AF37;background:#1c1917;color:#facc15;font-weight:800;font-size:13px;" />
+            <div style="position:relative;">
+              <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:var(--log-text, #e2e8f0);">نوع العمولة</label>
+              <input type="hidden" id="log-assign-comm-type" value="${escapeLogisticsHtml(defaultType)}" />
+              <button type="button" onclick="awsaToggleAssignMenu('commType', event)" style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:10px;border:1px solid rgba(212,175,55,0.45);background:var(--log-surface-2, #0b0b0d);color:var(--log-text, #fff);font-size:13px;font-weight:700;cursor:pointer;text-align:right;">
+                <span id="log-assign-comm-type-label">${escapeLogisticsHtml(commTypeLabel)}</span>
+                <span style="color:var(--log-gold, #D4AF37);">▾</span>
+              </button>
+              <div id="awsa-comm-type-menu" style="display:none;position:absolute;top:100%;left:0;right:0;margin-top:6px;z-index:100000;background:var(--log-dropdown-bg, #141417);border:1px solid rgba(212,175,55,0.5);border-radius:12px;padding:6px;box-shadow:0 16px 36px rgba(0,0,0,0.45);">
+                ${commTypeItemsHtml}
+              </div>
             </div>
             <div>
-              <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:#e2e8f0;">مبلغ التحصيل COD (ر.ي)</label>
-              <input type="number" step="0.01" id="log-assign-cod" value="${Number(defaultCod) || 0}" style="width:100%;padding:10px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;" />
+              <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:var(--log-text, #e2e8f0);">قيمة العمولة</label>
+              <input type="number" step="0.01" id="log-assign-comm-rate" value="${Number(defaultRate)}" oninput="recalcAssignModalPayout(${orderTotal})" style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--log-border, #334155);background:var(--log-surface-2, #0b0b0d);color:var(--log-text, #fff);font-size:13px;" />
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div>
+              <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:var(--log-gold, #D4AF37);">مستحق المندوب (ر.ي)</label>
+              <input type="number" step="0.01" id="log-assign-payout" value="${Number(initialPayout) || 0}" style="width:100%;padding:10px;border-radius:10px;border:1px solid #D4AF37;background:rgba(212,175,55,0.12);color:var(--log-text, #facc15);font-weight:800;font-size:13px;" />
+            </div>
+            <div>
+              <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px;color:var(--log-text, #e2e8f0);">مبلغ التحصيل COD (ر.ي)</label>
+              <input type="number" step="0.01" id="log-assign-cod" value="${Number(defaultCod) || 0}" style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--log-border, #334155);background:var(--log-surface-2, #0b0b0d);color:var(--log-text, #fff);font-size:13px;" />
             </div>
           </div>
         </div>
 
-        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.1);">
-          <button type="button" onclick="closeAssignCourierModal()" style="padding:9px 16px;border-radius:10px;border:1px solid #475569;background:transparent;color:#cbd5e1;font-weight:700;cursor:pointer;">إلغاء</button>
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px;padding-top:12px;border-top:1px solid var(--log-border, rgba(255,255,255,0.1));">
+          <button type="button" onclick="closeAssignCourierModal()" style="padding:9px 16px;border-radius:10px;border:1px solid var(--log-border, #475569);background:transparent;color:var(--log-muted, #cbd5e1);font-weight:700;cursor:pointer;">إلغاء</button>
           <button type="button" id="log-confirm-assign-btn" data-order-id="${escapeLogisticsHtml(order.id)}" onclick="submitAssignOrderToCourier(this.getAttribute('data-order-id'))" class="jarir-primary-btn" style="padding:9px 18px;border-radius:10px;font-weight:800;cursor:pointer;">تأكيد الإسناد</button>
         </div>
       </div>
@@ -18432,8 +19102,238 @@ async function submitAssignOrderToCourier(orderId) {
 }
 
 // =========================================================
-// وحدة اللوجستية والتوصيل - الجزء 3: الحالة والتسوية والطباعة
+// وحدة اللوجستية والتوصيل - الجزء 3: الحالة، أوامر الصرف، والطباعة
 // =========================================================
+function getLogisticsPayoutAmount(ship) {
+  const direct = parseFloat(ship?.courier_payout);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+
+  const rate = parseFloat(ship?.commission_rate) || 0;
+  if (!rate) return 0;
+
+  if (ship?.commission_type === 'fixed') return rate;
+  const base = parseFloat(ship?.cod_amount ?? ship?.order_total ?? ship?.total_amount ?? 0) || 0;
+  return Number(((base * rate) / 100).toFixed(2));
+}
+
+function generatePayoutOrderNumber() {
+  const d = new Date();
+  const y = String(d.getFullYear()).slice(-2);
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const rnd = Math.floor(100 + Math.random() * 900);
+  return `PAY-${y}${m}${day}-${rnd}`;
+}
+
+async function createCourierPayoutOrderForShipments(shipmentsList, courierId, courierName, notes = '') {
+  const client = typeof getLogisticsSupabaseClient === 'function'
+    ? getLogisticsSupabaseClient()
+    : (typeof sb !== 'undefined' ? sb : window.sb);
+
+  if (!client) {
+    throw new Error('تعذر الاتصال بقاعدة البيانات');
+  }
+
+  const eligible = (Array.isArray(shipmentsList) ? shipmentsList : []).filter(
+    (s) =>
+      String(s?.status || '').toLowerCase() === 'delivered' &&
+      !s?.is_settled &&
+      !['pending_approval', 'approved', 'paid'].includes(String(s?.payout_status || '').toLowerCase())
+  );
+
+  if (!eligible.length) {
+    return { created: false, reason: 'no_eligible_shipments' };
+  }
+
+  const totalAmount = eligible.reduce((sum, s) => sum + getLogisticsPayoutAmount(s), 0);
+  const shipmentIds = eligible.map((s) => s.id);
+  const nowIso = new Date().toISOString();
+  const currentState = typeof state !== 'undefined' ? state : (window.state || {});
+  const requestedBy =
+    currentState.currentUser?.name ||
+    currentState.currentUser?.email ||
+    currentState.user?.name ||
+    'مسؤول اللوجستية';
+
+  const payoutPayload = {
+    payout_number: generatePayoutOrderNumber(),
+    courier_id: String(courierId || eligible[0]?.courier_id || ''),
+    courier_name: String(courierName || eligible[0]?.courier_name || 'مندوب'),
+    shipment_ids: shipmentIds,
+    shipments_count: eligible.length,
+    total_amount: Number(totalAmount.toFixed(2)),
+    currency: 'YER',
+    status: 'pending_approval',
+    notes: notes || `أمر صرف مستحقات (${eligible.length}) شحنة مسلمة`,
+    requested_by: requestedBy,
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+
+  const { data: createdOrder, error: insertErr } = await client
+    .from('courier_payout_orders')
+    .insert([payoutPayload])
+    .select()
+    .single();
+
+  if (insertErr) throw insertErr;
+
+  const { error: shipErr } = await client
+    .from('logistics_shipments')
+    .update({
+      payout_order_id: createdOrder.id,
+      payout_status: 'pending_approval',
+      updated_at: nowIso
+    })
+    .in('id', shipmentIds);
+
+  if (shipErr) throw shipErr;
+
+  eligible.forEach((s) => {
+    s.payout_order_id = createdOrder.id;
+    s.payout_status = 'pending_approval';
+    s.updated_at = nowIso;
+  });
+
+  currentState.courierPayoutOrders = Array.isArray(currentState.courierPayoutOrders)
+    ? [createdOrder, ...currentState.courierPayoutOrders]
+    : [createdOrder];
+
+  return { created: true, order: createdOrder, count: eligible.length, totalAmount };
+}
+
+async function approveCourierPayoutOrder(payoutOrderId) {
+  const client = typeof getLogisticsSupabaseClient === 'function'
+    ? getLogisticsSupabaseClient()
+    : (typeof sb !== 'undefined' ? sb : window.sb);
+  if (!client) return showLogisticsNotice('تعذر الاتصال بقاعدة البيانات', true);
+
+  const currentState = typeof state !== 'undefined' ? state : (window.state || {});
+  const order = (currentState.courierPayoutOrders || []).find((o) => String(o.id) === String(payoutOrderId));
+  const approvedBy =
+    currentState.currentUser?.name ||
+    currentState.currentUser?.email ||
+    'اعتماد المالية';
+  const nowIso = new Date().toISOString();
+
+  try {
+    const { error } = await client
+      .from('courier_payout_orders')
+      .update({
+        status: 'approved',
+        approved_by: approvedBy,
+        approved_at: nowIso,
+        updated_at: nowIso
+      })
+      .eq('id', payoutOrderId);
+    if (error) throw error;
+
+    const shipIds = Array.isArray(order?.shipment_ids) ? order.shipment_ids : [];
+    if (shipIds.length) {
+      await client
+        .from('logistics_shipments')
+        .update({ payout_status: 'approved', updated_at: nowIso })
+        .in('id', shipIds);
+    }
+
+    showLogisticsNotice('تم اعتماد أمر الصرف من المالية بنجاح', false);
+    if (typeof loadLogisticsModuleData === 'function') await loadLogisticsModuleData();
+  } catch (err) {
+    console.error('Approve Payout Order Error:', err);
+    showLogisticsNotice('تعذر اعتماد أمر الصرف', true);
+  }
+}
+
+async function rejectCourierPayoutOrder(payoutOrderId, reason = '') {
+  const client = typeof getLogisticsSupabaseClient === 'function'
+    ? getLogisticsSupabaseClient()
+    : (typeof sb !== 'undefined' ? sb : window.sb);
+  if (!client) return showLogisticsNotice('تعذر الاتصال بقاعدة البيانات', true);
+
+  const currentState = typeof state !== 'undefined' ? state : (window.state || {});
+  const order = (currentState.courierPayoutOrders || []).find((o) => String(o.id) === String(payoutOrderId));
+  const nowIso = new Date().toISOString();
+
+  try {
+    const { error } = await client
+      .from('courier_payout_orders')
+      .update({
+        status: 'rejected',
+        rejection_reason: reason || 'مرفوض من المالية',
+        updated_at: nowIso
+      })
+      .eq('id', payoutOrderId);
+    if (error) throw error;
+
+    const shipIds = Array.isArray(order?.shipment_ids) ? order.shipment_ids : [];
+    if (shipIds.length) {
+      await client
+        .from('logistics_shipments')
+        .update({
+          payout_order_id: null,
+          payout_status: 'unsettled',
+          updated_at: nowIso
+        })
+        .in('id', shipIds);
+    }
+
+    showLogisticsNotice('تم رفض أمر الصرف وإعادة الشحنات للمستحقات', false);
+    if (typeof loadLogisticsModuleData === 'function') await loadLogisticsModuleData();
+  } catch (err) {
+    console.error('Reject Payout Order Error:', err);
+    showLogisticsNotice('تعذر رفض أمر الصرف', true);
+  }
+}
+
+async function markCourierPayoutOrderPaid(payoutOrderId, paymentMethod = 'cash', paymentReference = '') {
+  const client = typeof getLogisticsSupabaseClient === 'function'
+    ? getLogisticsSupabaseClient()
+    : (typeof sb !== 'undefined' ? sb : window.sb);
+  if (!client) return showLogisticsNotice('تعذر الاتصال بقاعدة البيانات', true);
+
+  const currentState = typeof state !== 'undefined' ? state : (window.state || {});
+  const order = (currentState.courierPayoutOrders || []).find((o) => String(o.id) === String(payoutOrderId));
+  const paidBy =
+    currentState.currentUser?.name ||
+    currentState.currentUser?.email ||
+    'المالية';
+  const nowIso = new Date().toISOString();
+
+  try {
+    const { error } = await client
+      .from('courier_payout_orders')
+      .update({
+        status: 'paid',
+        payment_method: paymentMethod,
+        payment_reference: paymentReference || null,
+        paid_by: paidBy,
+        paid_at: nowIso,
+        updated_at: nowIso
+      })
+      .eq('id', payoutOrderId);
+    if (error) throw error;
+
+    const shipIds = Array.isArray(order?.shipment_ids) ? order.shipment_ids : [];
+    if (shipIds.length) {
+      await client
+        .from('logistics_shipments')
+        .update({
+          is_settled: true,
+          settled_at: nowIso,
+          payout_status: 'paid',
+          updated_at: nowIso
+        })
+        .in('id', shipIds);
+    }
+
+    showLogisticsNotice('تم تنفيذ صرف المستحقات وتسوية الشحنات بنجاح', false);
+    if (typeof loadLogisticsModuleData === 'function') await loadLogisticsModuleData();
+  } catch (err) {
+    console.error('Mark Payout Order Paid Error:', err);
+    showLogisticsNotice('تعذر تنفيذ صرف أمر الصرف', true);
+  }
+}
+
 async function updateShipmentStatus(shipmentId, newStatus) {
   const isValidUuid = (val) =>
     typeof val === 'string' &&
@@ -18513,68 +19413,67 @@ async function updateShipmentStatus(shipmentId, newStatus) {
 async function settleCourierShipment(shipmentId) {
   const currentState = typeof state !== 'undefined' ? state : (window.state || {});
   const localShip = (currentState.logisticsShipments || []).find((s) => String(s.id) === String(shipmentId));
-  const shipLabel = localShip
-    ? `${localShip.order_number || localShip.waybill_number || shipmentId} — ${localShip.courier_name || 'مندوب'}`
-    : String(shipmentId);
-
-  const confirmed = typeof askActionConfirmation === 'function'
-    ? await askActionConfirmation({
-        type: 'edit',
-        title: 'تأكيد تسوية مستحقات الشحنة',
-        message: 'هل أنت متأكد من تسوية مستحقات هذه الشحنة للمندوب؟',
-        meta: shipLabel,
-        confirmText: 'نعم',
-        cancelText: 'إلغاء'
-      })
-    : window.confirm('هل تريد تأكيد تسوية مستحقات هذه الشحنة للمندوب؟');
-
-  if (!confirmed) return;
-
-  const client = typeof getLogisticsSupabaseClient === 'function'
-    ? getLogisticsSupabaseClient()
-    : (typeof sb !== 'undefined' ? sb : window.sb);
-
-  if (!client) {
-    showLogisticsNotice('تعذر الاتصال بقاعدة البيانات', true);
+  if (!localShip) {
+    showLogisticsNotice('تعذر العثور على الشحنة المحددة', true);
     return;
   }
 
-  const nowIso = new Date().toISOString();
+  if (String(localShip.status || '').toLowerCase() !== 'delivered') {
+    showLogisticsNotice('لا يمكن إنشاء أمر صرف قبل تأكيد تسليم الشحنة', true);
+    return;
+  }
+
+  if (localShip.is_settled || ['pending_approval', 'approved', 'paid'].includes(String(localShip.payout_status || ''))) {
+    showLogisticsNotice('هذه الشحنة مدرجة مسبقاً في أمر صرف أو تمت تسويتها', false);
+    return;
+  }
+
+  const shipLabel = `${localShip.order_number || localShip.waybill_number || shipmentId} — ${localShip.courier_name || 'مندوب'}`;
+  const confirmed = typeof askActionConfirmation === 'function'
+    ? await askActionConfirmation({
+        type: 'edit',
+        title: 'إنشاء أمر صرف للمالية',
+        message: 'سيتم إرسال مستحقات هذه الشحنة إلى المالية لاعتمادها وصرفها. هل تتابع؟',
+        meta: shipLabel,
+        confirmText: 'إرسال للمالية',
+        cancelText: 'إلغاء'
+      })
+    : window.confirm('إنشاء أمر صرف لهذه الشحنة وإرساله للمالية؟');
+
+  if (!confirmed) return;
 
   try {
-    const { error } = await client
-      .from('logistics_shipments')
-      .update({
-        is_settled: true,
-        settled_at: nowIso,
-        updated_at: nowIso
-      })
-      .eq('id', shipmentId);
-    if (error) throw error;
-
-    if (localShip) {
-      localShip.is_settled = true;
-      localShip.settled_at = nowIso;
-      localShip.updated_at = nowIso;
+    const res = await createCourierPayoutOrderForShipments(
+      [localShip],
+      localShip.courier_id,
+      localShip.courier_name
+    );
+    if (!res.created) {
+      showLogisticsNotice('لا توجد مستحقات قابلة لإنشاء أمر صرف', false);
+      return;
     }
 
-    showLogisticsNotice('تمت تسوية مستحقات الشحنة بنجاح', false);
+    showLogisticsNotice(`تم إنشاء أمر الصرف ${res.order.payout_number} وبانتظار اعتماد المالية`, false);
     if (typeof loadLogisticsModuleData === 'function') {
       await loadLogisticsModuleData();
     }
   } catch (err) {
-    console.error('Settle Shipment Error:', err);
-    showLogisticsNotice('تعذر تسوية مستحقات الشحنة', true);
+    console.error('Create Payout Order Error:', err);
+    showLogisticsNotice('تعذر إنشاء أمر الصرف', true);
   }
 }
 
 async function settleAllCourierShipments(courierId) {
   const currentState = typeof state !== 'undefined' ? state : (window.state || {});
   const targetList = (currentState.logisticsShipments || []).filter(
-    (s) => String(s.courier_id) === String(courierId) && s.status === 'delivered' && !s.is_settled
+    (s) =>
+      String(s.courier_id) === String(courierId) &&
+      String(s.status || '').toLowerCase() === 'delivered' &&
+      !s.is_settled &&
+      !['pending_approval', 'approved', 'paid'].includes(String(s.payout_status || '').toLowerCase())
   );
   if (!targetList.length) {
-    showLogisticsNotice('لا توجد شحنات مسلمة غير مسواة لهذا المندوب', false);
+    showLogisticsNotice('لا توجد شحنات مسلمة غير مسواة أو غير مدرجة في أمر صرف لهذا المندوب', false);
     return;
   }
 
@@ -18582,52 +19481,30 @@ async function settleAllCourierShipments(courierId) {
   const confirmed = typeof askActionConfirmation === 'function'
     ? await askActionConfirmation({
         type: 'edit',
-        title: 'تأكيد تسوية مستحقات المندوب',
-        message: `هل أنت متأكد من تسوية (${targetList.length}) شحنة مسلمة لهذا المندوب؟`,
+        title: 'إنشاء أمر صرف مجمع للمالية',
+        message: `سيتم إنشاء أمر صرف يشمل (${targetList.length}) شحنة مسلمة وإرساله لاعتماد المالية. هل تتابع؟`,
         meta: `${courierName} • عدد الشحنات: ${targetList.length}`,
-        confirmText: 'نعم',
+        confirmText: 'إرسال للمالية',
         cancelText: 'إلغاء'
       })
-    : window.confirm('تأكيد تسوية (' + targetList.length + ') شحنة مسلمة لهذا المندوب؟');
+    : window.confirm('إنشاء أمر صرف مجمع لـ (' + targetList.length + ') شحنة وإرساله للمالية؟');
 
   if (!confirmed) return;
 
-  const client = typeof getLogisticsSupabaseClient === 'function'
-    ? getLogisticsSupabaseClient()
-    : (typeof sb !== 'undefined' ? sb : window.sb);
-
-  if (!client) {
-    showLogisticsNotice('تعذر الاتصال بقاعدة البيانات', true);
-    return;
-  }
-
-  const nowIso = new Date().toISOString();
-  const ids = targetList.map((s) => s.id);
-
   try {
-    const { error } = await client
-      .from('logistics_shipments')
-      .update({
-        is_settled: true,
-        settled_at: nowIso,
-        updated_at: nowIso
-      })
-      .in('id', ids);
-    if (error) throw error;
+    const res = await createCourierPayoutOrderForShipments(targetList, courierId, courierName);
+    if (!res.created) {
+      showLogisticsNotice('لا توجد مستحقات قابلة للصرف', false);
+      return;
+    }
 
-    targetList.forEach((s) => {
-      s.is_settled = true;
-      s.settled_at = nowIso;
-      s.updated_at = nowIso;
-    });
-
-    showLogisticsNotice('تمت تسوية جميع مستحقات المندوب بنجاح', false);
+    showLogisticsNotice(`تم إنشاء أمر الصرف ${res.order.payout_number} (${res.count} شحنة) وبانتظار المالية`, false);
     if (typeof loadLogisticsModuleData === 'function') {
       await loadLogisticsModuleData();
     }
   } catch (err) {
-    console.error('Settle All Shipments Error:', err);
-    showLogisticsNotice('حدث خطأ أثناء تسوية المستحقات', true);
+    console.error('Create Bulk Payout Order Error:', err);
+    showLogisticsNotice('حدث خطأ أثناء إنشاء أمر الصرف', true);
   }
 }
 
@@ -18804,10 +19681,142 @@ function printLogisticsWaybill(orderId) {
       if (typeof renderActiveScreen === 'function') renderActiveScreen();
     }
 
-    function renderLogisticsShipmentsTab(orders, shipments) {
+function isOnlineStoreOrderForLogistics(ord, existingShip) {
+  if (!ord || typeof ord !== 'object') return false;
+
+  if (ord.is_pos === true || ord.is_cashier === true || ord.from_pos === true) return false;
+
+  const rawSource = String(
+    ord.order_source ??
+    ord.source ??
+    ord.channel ??
+    ord.sales_channel ??
+    ord.origin ??
+    ord.order_type ??
+    ord.type ??
+    ord.payment_channel ??
+    ''
+  ).trim().toLowerCase();
+
+  const posKeywords = [
+    'pos',
+    'cashier',
+    'counter',
+    'walk_in',
+    'walk-in',
+    'in_store',
+    'in-store',
+    'branch',
+    'كاشير',
+    'نقطة بيع',
+    'نقاط البيع',
+    'الفرع'
+  ];
+
+  if (rawSource && posKeywords.some((k) => rawSource === k || rawSource.includes(k))) {
+    return false;
+  }
+
+  const onlineKeywords = [
+    'online',
+    'store',
+    'web',
+    'website',
+    'ecommerce',
+    'e-commerce',
+    'app',
+    'mobile',
+    'checkout',
+    'متجر',
+    'إلكتروني',
+    'الكتروني'
+  ];
+
+  if (rawSource && onlineKeywords.some((k) => rawSource.includes(k))) {
+    return true;
+  }
+
+  // إذا كان له شحنة مسندة مسبقاً، نتحقق أنها ليست من كاشير
+  if (existingShip) return true;
+
+  // للطلبات القديمة غير المحددة المصدر: نشترط وجود بيانات توصيل/شحن أو مبلغ طلب فعلي
+  const totalVal = parseFloat(ord.total_amount ?? ord.total ?? 0) || 0;
+  const hasShippingInfo = Boolean(
+    ord.shipping_address || ord.address || ord.city || ord.delivery_zone || ord.delivery_method
+  );
+
+  return hasShippingInfo || (rawSource === '' && totalVal > 0);
+}
+function renderLogisticsShipmentsTab(orders, shipments) {
       const currentState = typeof state !== 'undefined' ? state : (window.state || {});
       const q = (currentState.logisticsSearch || '').trim().toLowerCase();
       const statusFilter = currentState.logisticsStatusFilter || 'all';
+
+      const statusOptions = [
+        { value: 'all', label: 'جميع الحالات' },
+        { value: 'pending', label: 'بانتظار الإسناد' },
+        { value: 'assigned', label: 'مسند لمندوب' },
+        { value: 'out_for_delivery', label: 'جاري التوصيل' },
+        { value: 'delivered', label: 'تم التسليم' },
+        { value: 'returned', label: 'مرتجع' }
+      ];
+
+      const rowStatusOptions = [
+        { value: 'assigned', label: 'مسند' },
+        { value: 'out_for_delivery', label: 'جاري التوصيل' },
+        { value: 'delivered', label: 'تم التسليم' },
+        { value: 'returned', label: 'مرتجع' },
+        { value: 'cancelled', label: 'ملغي' }
+      ];
+
+      const currentFilterLabel =
+        (statusOptions.find((o) => o.value === statusFilter) || statusOptions[0]).label;
+
+      window.awsaToggleShipFilterMenu = function (event) {
+        if (event) event.stopPropagation();
+        const menu = document.getElementById('awsa-ship-filter-menu');
+        if (!menu) return;
+        const isOpen = menu.style.display === 'block';
+        document.querySelectorAll('.awsa-ship-row-menu').forEach((el) => { el.style.display = 'none'; });
+        menu.style.display = isOpen ? 'none' : 'block';
+      };
+
+      window.awsaSelectShipFilter = function (value, event) {
+        if (event) event.stopPropagation();
+        const menu = document.getElementById('awsa-ship-filter-menu');
+        if (menu) menu.style.display = 'none';
+        if (typeof onLogisticsStatusFilterChange === 'function') {
+          onLogisticsStatusFilterChange(value);
+        }
+      };
+
+      window.awsaToggleRowStatusMenu = function (menuId, event) {
+        if (event) event.stopPropagation();
+        const target = document.getElementById(menuId);
+        if (!target) return;
+        const isOpen = target.style.display === 'block';
+        const filterMenu = document.getElementById('awsa-ship-filter-menu');
+        if (filterMenu) filterMenu.style.display = 'none';
+        document.querySelectorAll('.awsa-ship-row-menu').forEach((el) => { el.style.display = 'none'; });
+        target.style.display = isOpen ? 'none' : 'block';
+      };
+
+      window.awsaSelectRowStatus = function (shipId, value, event) {
+        if (event) event.stopPropagation();
+        document.querySelectorAll('.awsa-ship-row-menu').forEach((el) => { el.style.display = 'none'; });
+        if (typeof updateShipmentStatus === 'function') {
+          updateShipmentStatus(shipId, value);
+        }
+      };
+
+      if (!window.__awsaShipMenusDocBound) {
+        window.__awsaShipMenusDocBound = true;
+        document.addEventListener('click', function () {
+          const filterMenu = document.getElementById('awsa-ship-filter-menu');
+          if (filterMenu) filterMenu.style.display = 'none';
+          document.querySelectorAll('.awsa-ship-row-menu').forEach((el) => { el.style.display = 'none'; });
+        });
+      }
 
       const shipMap = {};
       shipments.forEach((s) => {
@@ -18832,10 +19841,45 @@ function printLogisticsWaybill(orderId) {
         return null;
       };
 
+      // نفس منطق «طلبات المتجر» في تجهيز الطلبات: استبعاد الكاشير والمكتملة افتراضياً
+      const isStorefrontOrder = (ord) => {
+        if (!ord || typeof ord !== 'object') return false;
+        if (ord.is_pos === true || ord.is_cashier === true || ord.from_pos === true) return false;
+
+        const src = String(
+          ord.order_source ?? ord.source ?? ord.channel ?? ord.sales_channel ?? ord.origin ?? ord.order_type ?? ''
+        ).trim().toLowerCase();
+
+        if (src.includes('pos') || src.includes('cashier') || src.includes('كاشير') || src.includes('counter')) {
+          return false;
+        }
+
+        const num = String(ord.order_number || ord.orderNumber || '').trim().toUpperCase();
+        if (num.startsWith('POS-') || num.startsWith('CSH-')) return false;
+
+        if (src.includes('storefront') || src.includes('online') || src.includes('store') || src.includes('web') || src.includes('متجر')) {
+          return true;
+        }
+
+        // إذا كانت دالة فلترة تجهيز الطلبات متاحة في التطبيق نستخدمها مباشرة
+        if (typeof isStoreOrder === 'function') return Boolean(isStoreOrder(ord));
+
+        return Boolean(ord.shipping_address || ord.address || ord.city);
+      };
+
+      const isCompletedOrder = (ord, ship) => {
+        const st = String(ship?.status || ord.logistics_status || ord.status || '').toLowerCase();
+        return ['delivered', 'completed', 'done', 'cancelled', 'canceled'].includes(st);
+      };
+
       const list = orders.filter((ord) => {
         const ship = findShipmentForOrder(ord);
+        if (!isStorefrontOrder(ord)) return false;
+
         const currentStatus = ship?.status || ord.logistics_status || 'pending';
+        if (statusFilter === 'all' && isCompletedOrder(ord, ship)) return false;
         if (statusFilter !== 'all' && currentStatus !== statusFilter) return false;
+
         if (!q) return true;
         const awbVal = ship?.waybill_number || ship?.tracking_number || ord.tracking_number || '';
         const courierVal = ship?.courier_name || ord.courier_name || '';
@@ -18849,6 +19893,27 @@ function printLogisticsWaybill(orderId) {
         ].filter(Boolean).join(' ').toLowerCase();
         return text.includes(q);
       });
+
+      const buildRowStatusDropdown = (ship, st, isMobile) => {
+        if (!ship) return '';
+        const menuId = 'awsa-row-status-' + (isMobile ? 'm-' : 'd-') + String(ship.id).replace(/[^a-zA-Z0-9_-]/g, '');
+        const currentLabel = (rowStatusOptions.find((o) => o.value === st) || rowStatusOptions[0]).label;
+        const itemsHtml = rowStatusOptions.map((opt) => {
+          const active = opt.value === st;
+          const safeShipId = String(ship.id).replace(/'/g, "\\'");
+          return '<button type="button" onclick="awsaSelectRowStatus(\'' + safeShipId + '\',\'' + opt.value + '\',event)" style="width:100%;text-align:right;padding:8px 12px;border:0;border-radius:8px;cursor:pointer;font-size:12px;font-weight:700;background:' + (active ? 'rgba(212,175,55,0.2)' : 'transparent') + ';color:' + (active ? 'var(--log-gold, #D4AF37)' : 'var(--log-text, #fff)') + ';">' + escapeLogisticsHtml(opt.label) + '</button>';
+        }).join('');
+
+        return '<div style="position:relative;' + (isMobile ? 'flex:1;min-width:125px;' : 'display:inline-block;') + '">' +
+          '<button type="button" onclick="awsaToggleRowStatusMenu(\'' + menuId + '\',event)" style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:' + (isMobile ? '8px 12px' : '6px 10px') + ';border-radius:10px;border:1px solid rgba(212,175,55,0.45);background:var(--log-surface-2, #0b0b0d);color:var(--log-text, #fff);font-size:12px;font-weight:800;cursor:pointer;">' +
+            '<span>' + escapeLogisticsHtml(currentLabel) + '</span>' +
+            '<span style="color:var(--log-gold, #D4AF37);">▾</span>' +
+          '</button>' +
+          '<div id="' + menuId + '" class="awsa-ship-row-menu" onclick="event.stopPropagation()" style="display:none;position:absolute;top:100%;right:0;min-width:165px;margin-top:6px;z-index:9999;background:var(--log-dropdown-bg, #141417);border:1px solid rgba(212,175,55,0.5);border-radius:12px;padding:6px;box-shadow:0 14px 32px rgba(0,0,0,0.35);">' +
+            itemsHtml +
+          '</div>' +
+        '</div>';
+      };
 
       const mobileCardsHtml = list.length
         ? list.map((ord) => {
@@ -18865,60 +19930,52 @@ function printLogisticsWaybill(orderId) {
             const courierSafe = escapeLogisticsHtml(courier);
             const ordIdSafe = escapeLogisticsHtml(ord.id);
 
-            const mobileStatusSelect = ship
-              ? '<select data-ship-id="' + escapeLogisticsHtml(ship.id) + '" onchange="updateShipmentStatus(this.getAttribute(\x27data-ship-id\x27), this.value)" style="flex:1;min-width:110px;padding:8px 10px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:12px;font-weight:700;">' +
-                  '<option value="assigned"' + (st === 'assigned' ? ' selected' : '') + '>مسند</option>' +
-                  '<option value="out_for_delivery"' + (st === 'out_for_delivery' ? ' selected' : '') + '>جاري التوصيل</option>' +
-                  '<option value="delivered"' + (st === 'delivered' ? ' selected' : '') + '>تم التسليم</option>' +
-                  '<option value="returned"' + (st === 'returned' ? ' selected' : '') + '>مرتجع</option>' +
-                  '<option value="cancelled"' + (st === 'cancelled' ? ' selected' : '') + '>ملغي</option>' +
-                '</select>'
-              : '';
+            const mobileStatusSelect = buildRowStatusDropdown(ship, st, true);
 
             const mobilePrintBtn = ship
-              ? '<button type="button" data-ord-id="' + ordIdSafe + '" onclick="printLogisticsWaybill(this.getAttribute(\x27data-ord-id\x27))" style="flex:1;min-width:115px;padding:8px 10px;border-radius:10px;border:1px solid #475569;background:#1e293b;color:#fff;font-size:12px;font-weight:800;cursor:pointer;text-align:center;">طباعة البوليصة</button>'
+              ? '<button type="button" data-ord-id="' + ordIdSafe + '" onclick="printLogisticsWaybill(this.getAttribute(\x27data-ord-id\x27))" style="flex:1;min-width:115px;padding:8px 10px;border-radius:10px;border:1px solid var(--log-border, #475569);background:var(--log-surface-2, #1e293b);color:var(--log-text, #fff);font-size:12px;font-weight:800;cursor:pointer;text-align:center;">طباعة البوليصة</button>'
               : '';
 
-            return '<div style="padding:14px;border-radius:16px;background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.08);display:flex;flex-direction:column;gap:10px;">' +
+            return '<div style="padding:14px;border-radius:16px;background:var(--log-surface, rgba(255,255,255,0.025));border:1px solid var(--log-border, rgba(255,255,255,0.08));display:flex;flex-direction:column;gap:10px;">' +
               '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">' +
                 '<div style="min-width:0;flex:1;">' +
-                  '<div style="font-size:14px;font-weight:900;color:#f8fafc;">' + customerName + '</div>' +
-                  (customerPhone ? '<div style="font-size:11px;color:#94a3b8;margin-top:2px;" dir="ltr">' + customerPhone + '</div>' : '') +
+                  '<div style="font-size:14px;font-weight:900;color:var(--log-text, #f8fafc);">' + customerName + '</div>' +
+                  (customerPhone ? '<div style="font-size:11px;color:var(--log-muted, #94a3b8);margin-top:2px;" dir="ltr">' + customerPhone + '</div>' : '') +
                 '</div>' +
-                '<div style="font-family:monospace;font-size:12px;font-weight:900;color:#fff;background:rgba(255,255,255,0.06);padding:4px 8px;border-radius:8px;white-space:nowrap;">#' + orderCode + '</div>' +
+                '<div style="font-family:monospace;font-size:12px;font-weight:900;color:var(--log-text, #fff);background:var(--log-surface-2, rgba(255,255,255,0.06));padding:4px 8px;border-radius:8px;white-space:nowrap;">#' + orderCode + '</div>' +
               '</div>' +
               '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;font-size:12px;">' +
-                '<div style="padding:8px 10px;border-radius:10px;background:rgba(0,0,0,0.25);">' +
-                  '<div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">رقم البوليصة</div>' +
-                  '<div style="font-family:monospace;font-weight:800;color:#D4AF37;word-break:break-word;">' + awbSafe + '</div>' +
+                '<div style="padding:8px 10px;border-radius:10px;background:var(--log-surface-2, rgba(0,0,0,0.25));border:1px solid var(--log-border, transparent);">' +
+                  '<div style="font-size:10px;color:var(--log-muted, #94a3b8);margin-bottom:2px;">رقم البوليصة</div>' +
+                  '<div style="font-family:monospace;font-weight:800;color:var(--log-gold, #D4AF37);word-break:break-word;">' + awbSafe + '</div>' +
                 '</div>' +
-                '<div style="padding:8px 10px;border-radius:10px;background:rgba(0,0,0,0.25);">' +
-                  '<div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">المندوب</div>' +
-                  '<div style="font-weight:700;color:#e2e8f0;word-break:break-word;">' + courierSafe + '</div>' +
+                '<div style="padding:8px 10px;border-radius:10px;background:var(--log-surface-2, rgba(0,0,0,0.25));border:1px solid var(--log-border, transparent);">' +
+                  '<div style="font-size:10px;color:var(--log-muted, #94a3b8);margin-bottom:2px;">المندوب</div>' +
+                  '<div style="font-weight:700;color:var(--log-text, #e2e8f0);word-break:break-word;">' + courierSafe + '</div>' +
                 '</div>' +
-                '<div style="padding:8px 10px;border-radius:10px;background:rgba(0,0,0,0.25);">' +
-                  '<div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">الإجمالي</div>' +
-                  '<div style="font-weight:900;color:#fff;">' + total.toLocaleString() + ' ر.ي</div>' +
+                '<div style="padding:8px 10px;border-radius:10px;background:var(--log-surface-2, rgba(0,0,0,0.25));border:1px solid var(--log-border, transparent);">' +
+                  '<div style="font-size:10px;color:var(--log-muted, #94a3b8);margin-bottom:2px;">الإجمالي</div>' +
+                  '<div style="font-weight:900;color:var(--log-text, #fff);">' + total.toLocaleString() + ' ر.ي</div>' +
                 '</div>' +
-                '<div style="padding:8px 10px;border-radius:10px;background:rgba(0,0,0,0.25);">' +
-                  '<div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">العمولة</div>' +
-                  '<div style="font-weight:900;color:#38bdf8;">' + payout.toLocaleString() + ' ر.ي</div>' +
+                '<div style="padding:8px 10px;border-radius:10px;background:var(--log-surface-2, rgba(0,0,0,0.25));border:1px solid var(--log-border, transparent);">' +
+                  '<div style="font-size:10px;color:var(--log-muted, #94a3b8);margin-bottom:2px;">العمولة</div>' +
+                  '<div style="font-weight:900;color:#0284c7;">' + payout.toLocaleString() + ' ر.ي</div>' +
                 '</div>' +
               '</div>' +
-              '<div style="padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);display:flex;flex-direction:column;gap:8px;">' +
+              '<div style="padding-top:10px;border-top:1px solid var(--log-border, rgba(255,255,255,0.08));display:flex;flex-direction:column;gap:8px;">' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
-                  '<span style="font-size:11px;color:#94a3b8;font-weight:700;">الحالة:</span>' +
+                  '<span style="font-size:11px;color:var(--log-muted, #94a3b8);font-weight:700;">الحالة:</span>' +
                   '<div>' + getLogisticsStatusBadge(st) + '</div>' +
                 '</div>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
-                  '<button type="button" data-ord-id="' + ordIdSafe + '" onclick="openAssignCourierModal(this.getAttribute(\x27data-ord-id\x27))" style="flex:1;min-width:120px;padding:8px 10px;border-radius:10px;border:1px solid #D4AF37;background:rgba(212,175,55,0.15);color:#facc15;font-size:12px;font-weight:800;cursor:pointer;text-align:center;">' + (ship ? 'تعديل الإسناد' : 'إسناد لمندوب') + '</button>' +
+                  '<button type="button" data-ord-id="' + ordIdSafe + '" onclick="openAssignCourierModal(this.getAttribute(\x27data-ord-id\x27))" style="flex:1;min-width:120px;padding:8px 10px;border-radius:10px;border:1px solid #D4AF37;background:rgba(212,175,55,0.15);color:var(--log-gold, #facc15);font-size:12px;font-weight:800;cursor:pointer;text-align:center;">' + (ship ? 'تعديل الإسناد' : 'إسناد لمندوب') + '</button>' +
                   mobileStatusSelect +
                   mobilePrintBtn +
                 '</div>' +
               '</div>' +
             '</div>';
           }).join('')
-        : '<div style="padding:26px;text-align:center;color:#94a3b8;font-size:13px;">لا توجد طلبات مطابقة للبحث أو الفلتر</div>';
+        : '<div style="padding:26px;text-align:center;color:var(--log-muted, #94a3b8);font-size:13px;">لا توجد طلبات متجر مطابقة للبحث أو الفلتر</div>';
 
       const rows = list.length
         ? list.map((ord) => {
@@ -18930,31 +19987,30 @@ function printLogisticsWaybill(orderId) {
             const payout = parseFloat(ship?.courier_payout ?? ord.courier_payout ?? 0) || 0;
 
             const statusControls = ship
-              ? '<select data-ship-id="' + escapeLogisticsHtml(ship.id) + '" onchange="updateShipmentStatus(this.getAttribute(\x27data-ship-id\x27), this.value)" style="padding:6px 8px;border-radius:8px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:11px;">' +
-                  '<option value="assigned"' + (st === 'assigned' ? ' selected' : '') + '>مسند</option>' +
-                  '<option value="out_for_delivery"' + (st === 'out_for_delivery' ? ' selected' : '') + '>جاري التوصيل</option>' +
-                  '<option value="delivered"' + (st === 'delivered' ? ' selected' : '') + '>تم التسليم</option>' +
-                  '<option value="returned"' + (st === 'returned' ? ' selected' : '') + '>مرتجع</option>' +
-                  '<option value="cancelled"' + (st === 'cancelled' ? ' selected' : '') + '>ملغي</option>' +
-                '</select>' +
-                '<button type="button" data-ord-id="' + escapeLogisticsHtml(ord.id) + '" onclick="printLogisticsWaybill(this.getAttribute(\x27data-ord-id\x27))" style="padding:6px 10px;border-radius:8px;border:1px solid #475569;background:#1e293b;color:#fff;font-size:11px;font-weight:700;cursor:pointer;">طباعة البوليصة</button>'
+              ? buildRowStatusDropdown(ship, st, false) +
+                '<button type="button" data-ord-id="' + escapeLogisticsHtml(ord.id) + '" onclick="printLogisticsWaybill(this.getAttribute(\x27data-ord-id\x27))" style="padding:6px 10px;border-radius:8px;border:1px solid var(--log-border, #475569);background:var(--log-surface-2, #1e293b);color:var(--log-text, #fff);font-size:11px;font-weight:700;cursor:pointer;">طباعة البوليصة</button>'
               : '';
 
-            return '<tr style="border-bottom:1px solid rgba(255,255,255,0.07);">' +
-              '<td style="padding:12px;font-weight:800;color:#fff;">#' + escapeLogisticsHtml(ord.order_number || ord.id) + '</td>' +
-              '<td style="padding:12px;"><div style="font-weight:700;color:#f8fafc;">' + escapeLogisticsHtml(ord.customer_name || 'عميل') + '</div><div style="font-size:11px;color:#94a3b8;" dir="ltr">' + escapeLogisticsHtml(ord.customer_phone || '') + '</div></td>' +
-              '<td style="padding:12px;font-family:monospace;font-weight:800;color:#D4AF37;">' + escapeLogisticsHtml(awb) + '</td>' +
-              '<td style="padding:12px;color:#e2e8f0;font-weight:600;">' + escapeLogisticsHtml(courier) + '</td>' +
-              '<td style="padding:12px;font-weight:800;color:#fff;">' + total.toLocaleString() + ' ر.ي</td>' +
-              '<td style="padding:12px;font-weight:800;color:#38bdf8;">' + payout.toLocaleString() + ' ر.ي</td>' +
+            return '<tr style="border-bottom:1px solid var(--log-border, rgba(255,255,255,0.07));">' +
+              '<td style="padding:12px;font-weight:800;color:var(--log-text, #fff);">#' + escapeLogisticsHtml(ord.order_number || ord.id) + '</td>' +
+              '<td style="padding:12px;"><div style="font-weight:700;color:var(--log-text, #f8fafc);">' + escapeLogisticsHtml(ord.customer_name || 'عميل') + '</div><div style="font-size:11px;color:var(--log-muted, #94a3b8);" dir="ltr">' + escapeLogisticsHtml(ord.customer_phone || '') + '</div></td>' +
+              '<td style="padding:12px;font-family:monospace;font-weight:800;color:var(--log-gold, #D4AF37);">' + escapeLogisticsHtml(awb) + '</td>' +
+              '<td style="padding:12px;color:var(--log-text, #e2e8f0);font-weight:600;">' + escapeLogisticsHtml(courier) + '</td>' +
+              '<td style="padding:12px;font-weight:800;color:var(--log-text, #fff);">' + total.toLocaleString() + ' ر.ي</td>' +
+              '<td style="padding:12px;font-weight:800;color:#0284c7;">' + payout.toLocaleString() + ' ر.ي</td>' +
               '<td style="padding:12px;">' + getLogisticsStatusBadge(st) + '</td>' +
               '<td style="padding:12px;"><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
-                '<button type="button" data-ord-id="' + escapeLogisticsHtml(ord.id) + '" onclick="openAssignCourierModal(this.getAttribute(\x27data-ord-id\x27))" style="padding:6px 10px;border-radius:8px;border:1px solid #D4AF37;background:rgba(212,175,55,0.15);color:#facc15;font-size:11px;font-weight:800;cursor:pointer;">' + (ship ? 'تعديل الإسناد' : 'إسناد لمندوب') + '</button>' +
+                '<button type="button" data-ord-id="' + escapeLogisticsHtml(ord.id) + '" onclick="openAssignCourierModal(this.getAttribute(\x27data-ord-id\x27))" style="padding:6px 10px;border-radius:8px;border:1px solid #D4AF37;background:rgba(212,175,55,0.15);color:var(--log-gold, #facc15);font-size:11px;font-weight:800;cursor:pointer;">' + (ship ? 'تعديل الإسناد' : 'إسناد لمندوب') + '</button>' +
                 statusControls +
               '</div></td>' +
             '</tr>';
           }).join('')
-        : '<tr><td colspan="8" style="padding:26px;text-align:center;color:#94a3b8;">لا توجد طلبات مطابقة للبحث أو الفلتر</td></tr>';
+        : '<tr><td colspan="8" style="padding:26px;text-align:center;color:var(--log-muted, #94a3b8);">لا توجد طلبات متجر مطابقة للبحث أو الفلتر</td></tr>';
+
+      const filterMenuItemsHtml = statusOptions.map((opt) => {
+        const active = opt.value === statusFilter;
+        return '<button type="button" onclick="awsaSelectShipFilter(\'' + opt.value + '\',event)" style="width:100%;text-align:right;padding:9px 12px;border:0;border-radius:8px;cursor:pointer;font-size:12px;font-weight:700;background:' + (active ? 'rgba(212,175,55,0.2)' : 'transparent') + ';color:' + (active ? 'var(--log-gold, #D4AF37)' : 'var(--log-text, #fff)') + ';">' + escapeLogisticsHtml(opt.label) + '</button>';
+      }).join('');
 
       return '<style>' +
         '.awsa-logistics-mobile{display:none;}' +
@@ -18965,129 +20021,282 @@ function printLogisticsWaybill(orderId) {
         '}' +
       '</style>' +
       '<div class="jarir-card" style="padding:18px;border-radius:18px;">' +
-        '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">' +
-          '<input type="text" placeholder="بحث برقم الطلب، البوليصة AWB، العميل أو المندوب..." value="' + escapeLogisticsHtml(currentState.logisticsSearch || '') + '" oninput="onLogisticsSearchInput(this.value)" style="flex:1;min-width:220px;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;" />' +
-          '<select onchange="onLogisticsStatusFilterChange(this.value)" style="padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;">' +
-            '<option value="all"' + (statusFilter === 'all' ? ' selected' : '') + '>جميع الحالات</option>' +
-            '<option value="pending"' + (statusFilter === 'pending' ? ' selected' : '') + '>بانتظار الإسناد</option>' +
-            '<option value="assigned"' + (statusFilter === 'assigned' ? ' selected' : '') + '>مسند لمندوب</option>' +
-            '<option value="out_for_delivery"' + (statusFilter === 'out_for_delivery' ? ' selected' : '') + '>جاري التوصيل</option>' +
-            '<option value="delivered"' + (statusFilter === 'delivered' ? ' selected' : '') + '>تم التسليم</option>' +
-            '<option value="returned"' + (statusFilter === 'returned' ? ' selected' : '') + '>مرتجع</option>' +
-          '</select>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;align-items:center;">' +
+          '<input type="text" placeholder="بحث برقم الطلب، البوليصة AWB، العميل أو المندوب..." value="' + escapeLogisticsHtml(currentState.logisticsSearch || '') + '" oninput="onLogisticsSearchInput(this.value)" style="flex:1;min-width:220px;padding:10px 12px;border-radius:10px;border:1px solid var(--log-border, #334155);background:var(--log-surface-2, #0b0b0d);color:var(--log-text, #fff);font-size:13px;" />' +
+          '<div style="position:relative;min-width:170px;">' +
+            '<button type="button" onclick="awsaToggleShipFilterMenu(event)" style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-radius:10px;border:1px solid rgba(212,175,55,0.5);background:var(--log-dropdown-bg, #141417);color:var(--log-text, #fff);font-size:13px;font-weight:800;cursor:pointer;">' +
+              '<span>' + escapeLogisticsHtml(currentFilterLabel) + '</span>' +
+              '<span style="color:var(--log-gold, #D4AF37);">▾</span>' +
+            '</button>' +
+            '<div id="awsa-ship-filter-menu" onclick="event.stopPropagation()" style="display:none;position:absolute;top:100%;left:0;min-width:195px;margin-top:6px;z-index:9999;background:var(--log-dropdown-bg, #141417);border:1px solid rgba(212,175,55,0.5);border-radius:12px;padding:6px;box-shadow:0 14px 32px rgba(0,0,0,0.35);">' +
+              filterMenuItemsHtml +
+            '</div>' +
+          '</div>' +
         '</div>' +
         '<div class="awsa-logistics-desktop" style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;text-align:right;">' +
-          '<thead><tr style="border-bottom:1px solid rgba(212,175,55,0.25);color:#D4AF37;">' +
+          '<thead><tr style="border-bottom:1px solid rgba(212,175,55,0.25);color:var(--log-gold, #D4AF37);">' +
             '<th style="padding:10px;">رقم الطلب</th><th style="padding:10px;">العميل</th><th style="padding:10px;">رقم البوليصة</th><th style="padding:10px;">المندوب</th><th style="padding:10px;">الإجمالي</th><th style="padding:10px;">العمولة</th><th style="padding:10px;">الحالة</th><th style="padding:10px;">الإجراءات</th>' +
           '</tr></thead><tbody>' + rows + '</tbody>' +
         '</table></div>' +
         '<div class="awsa-logistics-mobile">' + mobileCardsHtml + '</div>' +
       '</div>';
     }
-
+    
     // =========================================================
     // وحدة اللوجستية والتوصيل - الجزء 5: واجهة المناديب والإعدادات والرئيسية
     // =========================================================
-    function renderLogisticsCouriersTab(couriers, shipments) {
-      const cardsHtml = couriers.length
-        ? couriers.map((c) => {
-            const cShips = shipments.filter((s) => String(s.courier_id) === String(c.id));
-            const delivered = cShips.filter((s) => s.status === 'delivered');
-            const unsettled = delivered.filter((s) => !s.is_settled);
-            const unsettledTotal = unsettled.reduce((sum, s) => sum + (parseFloat(s.courier_payout) || 0), 0);
-            const settledTotal = delivered.filter((s) => s.is_settled).reduce((sum, s) => sum + (parseFloat(s.courier_payout) || 0), 0);
+function getHiddenLogisticsSettlementIds() {
+      try {
+        const raw = localStorage.getItem('awsa_hidden_logistics_settlements_v1');
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed.map(String) : [];
+      } catch (_) {
+        return [];
+      }
+    }
+
+    async function hideLogisticsSettlementRow(shipmentId) {
+      const idStr = String(shipmentId ?? '').trim();
+      if (!idStr) return;
+
+      const isAr = (typeof state !== 'undefined' && state?.lang) ? state.lang === 'ar' : true;
+      const confirmed = typeof askActionConfirmation === 'function'
+        ? await askActionConfirmation({
+            type: 'delete',
+            title: isAr ? 'إخفاء السجل من العرض' : 'Hide Row',
+            message: isAr
+              ? 'سيتم إخفاء هذا السجل من واجهة العرض فقط دون حذف بيانات التسوية أو المالية من قاعدة البيانات.'
+              : 'This row will be hidden from the UI only.',
+            confirmText: isAr ? 'إخفاء' : 'Hide',
+            cancelText: isAr ? 'إلغاء' : 'Cancel'
+          })
+        : confirm(isAr ? 'إخفاء هذا السجل من واجهة العرض؟' : 'Hide this row from UI?');
+      if (!confirmed) return;
+
+      const hiddenSet = new Set(getHiddenLogisticsSettlementIds());
+      hiddenSet.add(idStr);
+      try {
+        localStorage.setItem('awsa_hidden_logistics_settlements_v1', JSON.stringify(Array.from(hiddenSet)));
+      } catch (_) {}
+
+      if (typeof renderActiveScreen === 'function') {
+        renderActiveScreen();
+      } else if (typeof loadLogisticsModuleData === 'function') {
+        loadLogisticsModuleData();
+      }
+      if (typeof showToast === 'function') {
+        showToast(isAr ? 'تم إخفاء السجل من العرض' : 'Hidden from UI', '✅');
+      }
+    }
+
+function renderLogisticsCouriersTab(couriers, shipments) {
+      const safeCouriers = Array.isArray(couriers) ? couriers : [];
+      const safeShipments = Array.isArray(shipments) ? shipments : [];
+
+      const getShipmentCourierId = (s) =>
+        s?.courier_id ?? s?.delegate_id ?? s?.assigned_courier_id ?? s?.courierId ?? '';
+
+      const getShipmentPayout = (s) => {
+        const direct = parseFloat(s?.courier_payout);
+        if (Number.isFinite(direct) && direct > 0) return direct;
+
+        const rate = parseFloat(s?.commission_rate) || 0;
+        if (!rate) return 0;
+
+        if (s?.commission_type === 'fixed') return rate;
+        const base = parseFloat(s?.cod_amount ?? s?.order_total ?? s?.total_amount ?? 0) || 0;
+        return (base * rate) / 100;
+      };
+
+      const isDeliveredShipment = (s) => String(s?.status || '').toLowerCase() === 'delivered';
+      const isSettledShipment = (s) => Boolean(s?.is_settled);
+
+      const cardsHtml = safeCouriers.length
+        ? safeCouriers.map((c) => {
+            const cShips = safeShipments.filter((s) => String(getShipmentCourierId(s)) === String(c.id));
+            const delivered = cShips.filter(isDeliveredShipment);
+            const unsettled = delivered.filter((s) => !isSettledShipment(s));
+            const settled = delivered.filter(isSettledShipment);
+
+            const unsettledTotal = unsettled.reduce((sum, s) => sum + getShipmentPayout(s), 0);
+            const settledTotal = settled.reduce((sum, s) => sum + getShipmentPayout(s), 0);
+
+            const inProgressShips = cShips.filter((s) =>
+              ['assigned', 'out_for_delivery'].includes(String(s?.status || '').toLowerCase())
+            );
+            const inProgressTotal = inProgressShips.reduce((sum, s) => sum + getShipmentPayout(s), 0);
+
             const phonePart = c.phone ? ' • ' + escapeLogisticsHtml(c.phone) : '';
             const btnClass = unsettled.length > 0 ? 'jarir-primary-btn' : '';
             const btnStyle = unsettled.length > 0
               ? 'width:100%;padding:9px;border-radius:10px;font-size:12px;font-weight:800;cursor:pointer;'
-              : 'width:100%;padding:9px;border-radius:10px;font-size:12px;font-weight:800;cursor:not-allowed;background:rgba(255,255,255,0.06);color:#64748b;border:1px solid rgba(255,255,255,0.08);';
+              : 'width:100%;padding:9px;border-radius:10px;font-size:12px;font-weight:800;cursor:not-allowed;background:var(--log-surface-2);color:var(--log-muted);border:1px solid var(--log-border);';
 
             return '<div class="jarir-card" style="padding:18px;border-radius:16px;display:flex;flex-direction:column;justify-content:space-between;gap:14px;">' +
               '<div><div style="display:flex;justify-content:space-between;align-items:start;">' +
-                '<div><h4 style="margin:0;font-size:15px;font-weight:800;color:#fff;">' + escapeLogisticsHtml(c.name) + '</h4><span style="font-size:11px;color:#94a3b8;">' + escapeLogisticsHtml(c.role) + phonePart + '</span></div>' +
-                '<span style="background:rgba(212,175,55,0.18);color:#D4AF37;font-size:11px;font-weight:800;padding:4px 10px;border-radius:999px;">' + cShips.length + ' شحنة</span>' +
+                '<div><h4 style="margin:0;font-size:15px;font-weight:800;color:var(--log-text);">' + escapeLogisticsHtml(c.name) + '</h4><span style="font-size:11px;color:var(--log-muted);">' + escapeLogisticsHtml(c.role) + phonePart + '</span></div>' +
+                '<span style="background:rgba(212,175,55,0.18);color:var(--log-gold);font-size:11px;font-weight:800;padding:4px 10px;border-radius:999px;">' + cShips.length + ' شحنة</span>' +
               '</div>' +
-              '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;background:rgba(0,0,0,0.25);padding:10px;border-radius:10px;">' +
-                '<div><div style="font-size:11px;color:#94a3b8;">عمولات غير مسواة</div><div style="font-size:15px;font-weight:800;color:#facc15;">' + unsettledTotal.toLocaleString() + ' ر.ي</div></div>' +
-                '<div><div style="font-size:11px;color:#94a3b8;">ما تم صرفه</div><div style="font-size:15px;font-weight:800;color:#4ade80;">' + settledTotal.toLocaleString() + ' ر.ي</div></div>' +
-              '</div></div>' +
+              '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;background:var(--log-surface-2);border:1px solid var(--log-border);padding:10px;border-radius:10px;">' +
+                '<div><div style="font-size:11px;color:var(--log-muted);">عمولات غير مسواة</div><div style="font-size:15px;font-weight:800;color:#d97706;">' + unsettledTotal.toLocaleString() + ' ر.ي</div></div>' +
+                '<div><div style="font-size:11px;color:var(--log-muted);">ما تم صرفه</div><div style="font-size:15px;font-weight:800;color:#16a34a;">' + settledTotal.toLocaleString() + ' ر.ي</div></div>' +
+              '</div>' +
+              (inProgressShips.length > 0
+                ? '<div style="margin-top:8px;font-size:11px;color:#0284c7;">قيد التوصيل: ' + inProgressShips.length + ' شحنة (' + inProgressTotal.toLocaleString() + ' ر.ي تُستحق بعد التسليم)</div>'
+                : '') +
+              '</div>' +
               '<button type="button" data-courier-id="' + escapeLogisticsHtml(c.id) + '" onclick="settleAllCourierShipments(this.getAttribute(\x27data-courier-id\x27))" ' + (unsettled.length === 0 ? 'disabled' : '') + ' class="' + btnClass + '" style="' + btnStyle + '">تسوية المستحقات (' + unsettled.length + ' شحنة)</button>' +
             '</div>';
           }).join('')
-        : '<div class="jarir-card" style="padding:24px;text-align:center;color:#94a3b8;border-radius:16px;grid-column:1/-1;">لا يوجد مناديب مضافون حالياً في سجل الموارد البشرية</div>';
+        : '<div class="jarir-card" style="padding:24px;text-align:center;color:var(--log-muted);border-radius:16px;grid-column:1/-1;">لا يوجد مناديب مضافون حالياً في سجل الموارد البشرية</div>';
 
-      const deliveredList = shipments.filter((s) => s.status === 'delivered');
-      const tableRows = deliveredList.length
-        ? deliveredList.map((s) => {
+      const hiddenIds = new Set(typeof getHiddenLogisticsSettlementIds === 'function' ? getHiddenLogisticsSettlementIds() : []);
+      const relevantList = safeShipments.filter((s) =>
+        ['delivered', 'assigned', 'out_for_delivery'].includes(String(s?.status || '').toLowerCase()) &&
+        !hiddenIds.has(String(s?.id ?? ''))
+      );
+
+      const tableRows = relevantList.length
+        ? relevantList.map((s) => {
+            const delivered = isDeliveredShipment(s);
+            const settled = isSettledShipment(s);
+            const payout = getShipmentPayout(s);
+            const waybill = s.waybill_number || s.tracking_number || '-';
             const commLabel = s.commission_type === 'percentage'
               ? (Number(s.commission_rate || 0) + '%')
               : (Number(s.commission_rate || 0).toLocaleString() + ' ر.ي');
             const settledDate = s.settled_at ? new Date(s.settled_at).toLocaleDateString('ar-EG') : 'مسوى';
-            const statusCell = s.is_settled
-              ? '<span style="background:rgba(34,197,94,0.2);color:#4ade80;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;">تمت التسوية</span>'
-              : '<span style="background:rgba(212,175,55,0.2);color:#facc15;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;">بانتظار الصرف</span>';
-            const actionCell = !s.is_settled
-              ? '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="settleCourierShipment(this.getAttribute(\x27data-ship-id\x27))" style="padding:6px 12px;border-radius:8px;background:#16a34a;color:#fff;border:none;font-size:11px;font-weight:800;cursor:pointer;">تسوية الآن</button>'
-              : '<span style="font-size:11px;color:#94a3b8;">' + escapeLogisticsHtml(settledDate) + '</span>';
 
-            return '<tr style="border-bottom:1px solid rgba(255,255,255,0.07);">' +
-              '<td style="padding:10px;font-family:monospace;font-weight:800;color:#D4AF37;">' + escapeLogisticsHtml(s.tracking_number || '-') + '</td>' +
-              '<td style="padding:10px;color:#f8fafc;font-weight:700;">' + escapeLogisticsHtml(s.courier_name || '-') + '</td>' +
-              '<td style="padding:10px;color:#cbd5e1;">' + escapeLogisticsHtml(commLabel) + '</td>' +
-              '<td style="padding:10px;font-weight:800;color:#fff;">' + Number(s.courier_payout || 0).toLocaleString() + ' ر.ي</td>' +
+            let statusCell = '';
+            let actionMain = '';
+
+            if (!delivered) {
+              statusCell = getLogisticsStatusBadge(s.status);
+              actionMain = '<span style="font-size:11px;color:var(--log-muted);">بعد التسليم</span>';
+            } else if (settled) {
+              statusCell = '<span style="background:rgba(34,197,94,0.2);color:#16a34a;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;">تمت التسوية</span>';
+              actionMain = '<span style="font-size:11px;color:var(--log-muted);">' + escapeLogisticsHtml(settledDate) + '</span>';
+            } else {
+              statusCell = '<span style="background:rgba(212,175,55,0.2);color:#b45309;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;">بانتظار الصرف</span>';
+              actionMain = '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="settleCourierShipment(this.getAttribute(\x27data-ship-id\x27))" style="padding:6px 12px;border-radius:8px;background:#16a34a;color:#fff;border:none;font-size:11px;font-weight:800;cursor:pointer;">تسوية الآن</button>';
+            }
+
+            const deleteBtn = '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="hideLogisticsSettlementRow(this.getAttribute(\x27data-ship-id\x27))" style="padding:5px 9px;border-radius:8px;background:rgba(239,68,68,0.14);color:#ef4444;border:1px solid rgba(239,68,68,0.35);font-size:11px;font-weight:800;cursor:pointer;" title="إخفاء من العرض">حذف</button>';
+            const actionCell = '<div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">' + actionMain + deleteBtn + '</div>';
+
+            return '<tr style="border-bottom:1px solid var(--log-border);">' +
+              '<td style="padding:10px;font-family:monospace;font-weight:800;color:var(--log-gold);">' + escapeLogisticsHtml(waybill) + '</td>' +
+              '<td style="padding:10px;color:var(--log-text);font-weight:700;">' + escapeLogisticsHtml(s.courier_name || '-') + '</td>' +
+              '<td style="padding:10px;color:var(--log-muted);">' + escapeLogisticsHtml(commLabel) + '</td>' +
+              '<td style="padding:10px;font-weight:800;color:var(--log-text);">' + payout.toLocaleString() + ' ر.ي</td>' +
               '<td style="padding:10px;">' + statusCell + '</td>' +
               '<td style="padding:10px;">' + actionCell + '</td>' +
             '</tr>';
           }).join('')
-        : '<tr><td colspan="6" style="padding:20px;text-align:center;color:#94a3b8;">لا توجد شحنات مسلمة مسجلة بعد</td></tr>';
+        : '<tr><td colspan="6" style="padding:20px;text-align:center;color:var(--log-muted);">لا توجد شحنات مسلمة أو قيد التوصيل مسجلة بعد</td></tr>';
 
-      return '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px;margin-bottom:20px;">' + cardsHtml + '</div>' +
+      const mobileCardsHtml = relevantList.length
+        ? relevantList.map((s) => {
+            const delivered = isDeliveredShipment(s);
+            const settled = isSettledShipment(s);
+            const payout = getShipmentPayout(s);
+            const waybill = s.waybill_number || s.tracking_number || '-';
+            const commLabel = s.commission_type === 'percentage'
+              ? (Number(s.commission_rate || 0) + '%')
+              : (Number(s.commission_rate || 0).toLocaleString() + ' ر.ي');
+            const settledDate = s.settled_at ? new Date(s.settled_at).toLocaleDateString('ar-EG') : 'مسوى';
+
+            let statusBadge = '';
+            let actionMain = '';
+
+            if (!delivered) {
+              statusBadge = getLogisticsStatusBadge(s.status);
+              actionMain = '<span style="font-size:11px;color:var(--log-muted);">بعد التسليم</span>';
+            } else if (settled) {
+              statusBadge = '<span style="background:rgba(34,197,94,0.2);color:#16a34a;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap;">تمت التسوية</span>';
+              actionMain = '<span style="font-size:11px;color:var(--log-muted);">' + escapeLogisticsHtml(settledDate) + '</span>';
+            } else {
+              statusBadge = '<span style="background:rgba(212,175,55,0.2);color:#b45309;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap;">بانتظار الصرف</span>';
+              actionMain = '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="settleCourierShipment(this.getAttribute(\x27data-ship-id\x27))" style="padding:6px 10px;border-radius:8px;background:#16a34a;color:#fff;border:none;font-size:11px;font-weight:800;cursor:pointer;">تسوية الآن</button>';
+            }
+
+            const deleteBtn = '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="hideLogisticsSettlementRow(this.getAttribute(\x27data-ship-id\x27))" style="padding:5px 10px;border-radius:8px;background:rgba(239,68,68,0.14);color:#ef4444;border:1px solid rgba(239,68,68,0.35);font-size:11px;font-weight:800;cursor:pointer;" title="إخفاء من العرض">حذف</button>';
+
+            return '<div style="background:var(--log-surface-2);border:1px solid var(--log-border);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:10px;">' +
+              '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding-bottom:8px;border-bottom:1px solid var(--log-border);">' +
+                '<span style="font-family:monospace;font-size:12px;font-weight:800;color:var(--log-gold);direction:ltr;">' + escapeLogisticsHtml(waybill) + '</span>' +
+                '<span style="font-size:12px;font-weight:800;color:var(--log-text);">' + escapeLogisticsHtml(s.courier_name || '-') + '</span>' +
+                '<span style="font-size:11px;font-weight:700;color:var(--log-muted);background:rgba(212,175,55,0.12);padding:2px 8px;border-radius:999px;">عمولة: ' + escapeLogisticsHtml(commLabel) + '</span>' +
+              '</div>' +
+              '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                  '<span style="font-size:13px;font-weight:900;color:var(--log-text);">' + payout.toLocaleString() + ' ر.ي</span>' +
+                  statusBadge +
+                '</div>' +
+                '<div style="display:inline-flex;align-items:center;gap:6px;">' + actionMain + deleteBtn + '</div>' +
+              '</div>' +
+            '</div>';
+          }).join('')
+        : '<div style="padding:20px;text-align:center;color:var(--log-muted);font-size:12px;">لا توجد شحنات مسلمة أو قيد التوصيل مسجلة بعد</div>';
+
+      const responsiveStyle = '<style>' +
+        '.awsa-settlement-mobile-list{display:none;}' +
+        '.awsa-settlement-desktop-table{display:block;}' +
+        '@media (max-width:767px){' +
+          '.awsa-settlement-desktop-table{display:none;}' +
+          '.awsa-settlement-mobile-list{display:flex;flex-direction:column;gap:10px;}' +
+        '}' +
+      '</style>';
+
+      return responsiveStyle +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px;margin-bottom:20px;">' + cardsHtml + '</div>' +
         '<div class="jarir-card" style="padding:18px;border-radius:18px;">' +
-          '<h3 style="margin:0 0 14px;font-size:15px;font-weight:800;color:#D4AF37;">سجل عمولات وتسويات الشحنات المسلمة</h3>' +
-          '<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;text-align:right;">' +
-            '<thead><tr style="border-bottom:1px solid rgba(212,175,55,0.25);color:#D4AF37;">' +
+          '<h3 style="margin:0 0 14px;font-size:15px;font-weight:800;color:var(--log-gold);">سجل عمولات وتسويات الشحنات</h3>' +
+          '<div class="awsa-settlement-desktop-table" style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;text-align:right;">' +
+            '<thead><tr style="border-bottom:1px solid rgba(212,175,55,0.25);color:var(--log-gold);">' +
               '<th style="padding:10px;">رقم البوليصة</th><th style="padding:10px;">المندوب</th><th style="padding:10px;">معادلة العمولة</th><th style="padding:10px;">المبلغ المستحق</th><th style="padding:10px;">حالة التسوية</th><th style="padding:10px;">الإجراء</th>' +
             '</tr></thead><tbody>' + tableRows + '</tbody>' +
-          '</table></div></div>';
+          '</table></div>' +
+          '<div class="awsa-settlement-mobile-list">' + mobileCardsHtml + '</div>' +
+        '</div>';
     }
-
-    function renderLogisticsSettingsTab() {
+function renderLogisticsSettingsTab() {
       const currentState = typeof state !== 'undefined' ? state : (window.state || {});
       const s = currentState.logisticsSettings || {};
       const fixedFeeVal = escapeLogisticsHtml(Number(s.fixed_shipping_fee ?? 0));
       const thresholdVal = escapeLogisticsHtml(Number(s.free_shipping_threshold ?? 0));
       const commRateVal = escapeLogisticsHtml(Number(s.default_commission_rate ?? 10));
 
-      return '<form onsubmit="saveLogisticsSettings(event)" class="jarir-card" style="padding:22px;border-radius:18px;max-width:820px;">' +
-        '<h3 style="margin:0 0 16px;font-size:16px;font-weight:800;color:#D4AF37;border-bottom:1px solid rgba(255,255,255,0.1);padding-bottom:12px;">إعدادات سياسة الشحن وعمولات المناديب</h3>' +
+      return '<form onsubmit="saveLogisticsSettings(event)" class="jarir-card awsa-log-settings-form" style="padding:22px;border-radius:18px;max-width:820px;">' +
+        '<h3 style="margin:0 0 16px;font-size:16px;font-weight:800;color:var(--log-gold);border-bottom:1px solid var(--log-border);padding-bottom:12px;">إعدادات سياسة الشحن وعمولات المناديب</h3>' +
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px;">' +
-          '<div><label style="display:block;font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:6px;">نظام احتساب الشحن في المتجر</label>' +
-          '<select id="log-set-mode" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;">' +
+          '<div><label class="awsa-log-label">نظام احتساب الشحن في المتجر</label>' +
+          '<select id="log-set-mode" class="awsa-log-control">' +
             '<option value="free"' + (s.shipping_mode === 'free' ? ' selected' : '') + '>شحن مجاني لجميع الطلبات</option>' +
             '<option value="fixed"' + (s.shipping_mode === 'fixed' ? ' selected' : '') + '>رسوم شحن ثابتة</option>' +
             '<option value="free_above"' + (s.shipping_mode === 'free_above' ? ' selected' : '') + '>مجاني فوق مبلغ محدد</option>' +
           '</select></div>' +
-          '<div><label style="display:block;font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:6px;">رسوم الشحن الثابتة (ر.ي)</label>' +
-          '<input type="number" step="0.01" id="log-set-fixed-fee" value="' + fixedFeeVal + '" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;" /></div>' +
-          '<div><label style="display:block;font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:6px;">الحد الأدنى للشحن المجاني (ر.ي)</label>' +
-          '<input type="number" step="0.01" id="log-set-threshold" value="' + thresholdVal + '" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;" /></div>' +
+          '<div><label class="awsa-log-label">رسوم الشحن الثابتة (ر.ي)</label>' +
+          '<input type="number" step="0.01" id="log-set-fixed-fee" value="' + fixedFeeVal + '" class="awsa-log-control" /></div>' +
+          '<div><label class="awsa-log-label">الحد الأدنى للشحن المجاني (ر.ي)</label>' +
+          '<input type="number" step="0.01" id="log-set-threshold" value="' + thresholdVal + '" class="awsa-log-control" /></div>' +
         '</div>' +
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.08);">' +
-          '<div><label style="display:block;font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:6px;">نوع العمولة الافتراضي للمندوب</label>' +
-          '<select id="log-set-comm-type" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;">' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px;padding-top:14px;border-top:1px solid var(--log-border);">' +
+          '<div><label class="awsa-log-label">نوع العمولة الافتراضي للمندوب</label>' +
+          '<select id="log-set-comm-type" class="awsa-log-control">' +
             '<option value="percentage"' + (s.default_commission_type === 'percentage' ? ' selected' : '') + '>نسبة مئوية من الطلب (%)</option>' +
             '<option value="fixed"' + (s.default_commission_type === 'fixed' ? ' selected' : '') + '>مبلغ ثابت لكل شحنة (ر.ي)</option>' +
           '</select></div>' +
-          '<div><label style="display:block;font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:6px;">قيمة / نسبة العمولة الافتراضية</label>' +
-          '<input type="number" step="0.01" id="log-set-comm-rate" value="' + commRateVal + '" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;" /></div>' +
+          '<div><label class="awsa-log-label">قيمة / نسبة العمولة الافتراضية</label>' +
+          '<input type="number" step="0.01" id="log-set-comm-rate" value="' + commRateVal + '" class="awsa-log-control" /></div>' +
         '</div>' +
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:20px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.08);align-items:center;">' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:20px;padding-top:14px;border-top:1px solid var(--log-border);align-items:center;">' +
           '<div style="display:flex;align-items:center;gap:10px;">' +
-            '<input type="checkbox" id="log-set-3pl-enabled"' + (s.third_party_enabled ? ' checked' : '') + ' style="width:18px;height:18px;accent-color:#D4AF37;" />' +
-            '<label for="log-set-3pl-enabled" style="font-size:13px;font-weight:700;color:#f8fafc;cursor:pointer;">تفعيل الربط مع شركات الشحن الخارجية</label>' +
+            '<input type="checkbox" id="log-set-3pl-enabled"' + (s.third_party_enabled ? ' checked' : '') + ' style="width:18px;height:18px;accent-color:var(--log-gold);" />' +
+            '<label for="log-set-3pl-enabled" class="awsa-log-label" style="margin:0;cursor:pointer;">تفعيل الربط مع شركات الشحن الخارجية</label>' +
           '</div>' +
-          '<div><label style="display:block;font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:6px;">شركة الشحن المعتمدة</label>' +
-          '<select id="log-set-3pl-provider" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b0b0d;color:#fff;font-size:13px;">' +
+          '<div><label class="awsa-log-label">شركة الشحن المعتمدة</label>' +
+          '<select id="log-set-3pl-provider" class="awsa-log-control">' +
             '<option value="none"' + (s.third_party_provider === 'none' ? ' selected' : '') + '>توصيل داخلي فقط (مناديب المتجر)</option>' +
             '<option value="aramex"' + (s.third_party_provider === 'aramex' ? ' selected' : '') + '>أرامكس (Aramex)</option>' +
             '<option value="smsa"' + (s.third_party_provider === 'smsa' ? ' selected' : '') + '>سمسا (SMSA)</option>' +
@@ -19098,13 +20307,199 @@ function printLogisticsWaybill(orderId) {
           '<button type="submit" class="jarir-primary-btn" style="padding:11px 26px;border-radius:12px;font-size:13px;font-weight:800;cursor:pointer;">حفظ إعدادات اللوجستية</button>' +
         '</div></form>';
     }
+    
+    async function loadCourierPayoutOrders() {
+      const currentState = typeof state !== 'undefined' ? state : (window.state || {});
+      const client = typeof getLogisticsSupabaseClient === 'function'
+        ? getLogisticsSupabaseClient()
+        : (typeof sb !== 'undefined' ? sb : window.sb);
 
-    function renderLogisticsModuleHtml() {
+      if (!client) return [];
+
+      try {
+        const { data, error } = await client
+          .from('courier_payout_orders')
+          .select('*')
+          .order('created_at', { ascending: false });
+
+        if (error) {
+          console.warn('loadCourierPayoutOrders warning:', error);
+          return Array.isArray(currentState.courierPayoutOrders) ? currentState.courierPayoutOrders : [];
+        }
+
+        currentState.courierPayoutOrders = Array.isArray(data) ? data : [];
+        return currentState.courierPayoutOrders;
+      } catch (err) {
+        console.warn('loadCourierPayoutOrders error:', err);
+        return Array.isArray(currentState.courierPayoutOrders) ? currentState.courierPayoutOrders : [];
+      }
+    }
+
+function renderLogisticsPayoutOrdersTab(payoutOrders) {
+      const list = Array.isArray(payoutOrders) ? payoutOrders : [];
+
+      const statusMeta = {
+        pending_approval: { label: 'بانتظار اعتماد المالية', bg: 'rgba(245,158,11,0.18)', color: '#d97706' },
+        approved: { label: 'معتمد للصرف (بانتظار المالية)', bg: 'rgba(14,165,233,0.18)', color: '#0284c7' },
+        paid: { label: 'تم الصرف', bg: 'rgba(34,197,94,0.2)', color: '#16a34a' },
+        rejected: { label: 'مرفوض / معاد', bg: 'rgba(239,68,68,0.18)', color: '#dc2626' }
+      };
+
+      const rowsHtml = list.length
+        ? list.map((po) => {
+            const st = String(po.status || 'pending_approval');
+            const meta = statusMeta[st] || statusMeta.pending_approval;
+            const dateStr = po.created_at ? new Date(po.created_at).toLocaleDateString('ar-EG') : '-';
+
+            const actionLabel =
+              st === 'pending_approval' ? 'في المالية (بانتظار الاعتماد)' :
+              st === 'approved' ? 'في المالية (بانتظار الصرف)' :
+              st === 'paid' ? 'مصروف من المالية' :
+              'مغلق / معاد';
+
+            const actionsHtml = '<span style="font-size:11px;font-weight:700;color:var(--log-muted);">' + escapeLogisticsHtml(actionLabel) + '</span>';
+
+            const refInfo = po.payment_reference
+              ? '<div style="font-size:10px;color:var(--log-muted);">مرجع: ' + escapeLogisticsHtml(po.payment_reference) + '</div>'
+              : '';
+
+            const reasonInfo = po.rejection_reason
+              ? '<div style="font-size:10px;color:#dc2626;">سبب: ' + escapeLogisticsHtml(po.rejection_reason) + '</div>'
+              : '';
+
+            return '<tr style="border-bottom:1px solid var(--log-border);">' +
+              '<td style="padding:10px;font-family:monospace;font-weight:800;color:var(--log-gold);">' + escapeLogisticsHtml(po.payout_number || '-') + '</td>' +
+              '<td style="padding:10px;font-weight:700;color:var(--log-text);">' + escapeLogisticsHtml(po.courier_name || '-') + '</td>' +
+              '<td style="padding:10px;color:var(--log-muted);">' + Number(po.shipments_count || 0) + ' شحنة</td>' +
+              '<td style="padding:10px;font-weight:900;color:var(--log-text);">' + Number(po.total_amount || 0).toLocaleString() + ' ر.ي' + refInfo + reasonInfo + '</td>' +
+              '<td style="padding:10px;"><span style="background:' + meta.bg + ';color:' + meta.color + ';padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;">' + escapeLogisticsHtml(meta.label) + '</span></td>' +
+              '<td style="padding:10px;font-size:11px;color:var(--log-muted);">' + escapeLogisticsHtml(dateStr) + '</td>' +
+              '<td style="padding:10px;">' + actionsHtml + '</td>' +
+            '</tr>';
+          }).join('')
+        : '<tr><td colspan="7" style="padding:24px;text-align:center;color:var(--log-muted);">لا توجد أوامر صرف مسجلة بعد</td></tr>';
+
+      const mobileCardsHtml = list.length
+        ? list.map((po) => {
+            const st = String(po.status || 'pending_approval');
+            const meta = statusMeta[st] || statusMeta.pending_approval;
+            const dateStr = po.created_at ? new Date(po.created_at).toLocaleDateString('ar-EG') : '-';
+
+            const actionLabel =
+              st === 'pending_approval' ? 'في المالية (بانتظار الاعتماد)' :
+              st === 'approved' ? 'في المالية (بانتظار الصرف)' :
+              st === 'paid' ? 'مصروف من المالية' :
+              'مغلق / معاد';
+
+            const refInfo = po.payment_reference
+              ? '<div style="font-size:10px;color:var(--log-muted);">مرجع: ' + escapeLogisticsHtml(po.payment_reference) + '</div>'
+              : '';
+
+            const reasonInfo = po.rejection_reason
+              ? '<div style="font-size:10px;color:#dc2626;">سبب: ' + escapeLogisticsHtml(po.rejection_reason) + '</div>'
+              : '';
+
+            return '<div style="background:var(--log-surface-2);border:1px solid var(--log-border);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:10px;">' +
+              '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding-bottom:8px;border-bottom:1px solid var(--log-border);">' +
+                '<span style="font-family:monospace;font-size:12px;font-weight:800;color:var(--log-gold);direction:ltr;">' + escapeLogisticsHtml(po.payout_number || '-') + '</span>' +
+                '<span style="font-size:12px;font-weight:800;color:var(--log-text);">' + escapeLogisticsHtml(po.courier_name || '-') + '</span>' +
+                '<span style="font-size:11px;font-weight:700;color:var(--log-muted);background:rgba(212,175,55,0.12);padding:2px 8px;border-radius:999px;">' + Number(po.shipments_count || 0) + ' شحنة</span>' +
+              '</div>' +
+              '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+                '<div style="display:flex;flex-direction:column;gap:2px;">' +
+                  '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                    '<span style="font-size:13px;font-weight:900;color:var(--log-text);">' + Number(po.total_amount || 0).toLocaleString() + ' ر.ي</span>' +
+                    '<span style="background:' + meta.bg + ';color:' + meta.color + ';padding:3px 9px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap;">' + escapeLogisticsHtml(meta.label) + '</span>' +
+                  '</div>' +
+                  refInfo +
+                  reasonInfo +
+                '</div>' +
+                '<div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px;">' +
+                  '<span style="font-size:11px;font-weight:700;color:var(--log-muted);">' + escapeLogisticsHtml(actionLabel) + '</span>' +
+                  '<span style="font-size:10px;color:var(--log-muted);">' + escapeLogisticsHtml(dateStr) + '</span>' +
+                '</div>' +
+              '</div>' +
+            '</div>';
+          }).join('')
+        : '<div style="padding:24px;text-align:center;color:var(--log-muted);font-size:12px;">لا توجد أوامر صرف مسجلة بعد</div>';
+
+      const responsiveStyle = '<style>' +
+        '.awsa-payouts-mobile-list{display:none;}' +
+        '.awsa-payouts-desktop-table{display:block;}' +
+        '@media (max-width:767px){' +
+          '.awsa-payouts-desktop-table{display:none;}' +
+          '.awsa-payouts-mobile-list{display:flex;flex-direction:column;gap:10px;}' +
+        '}' +
+      '</style>';
+
+      return responsiveStyle +
+        '<div class="jarir-card" style="padding:18px;border-radius:18px;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px;">' +
+            '<h3 style="margin:0;font-size:15px;font-weight:800;color:var(--log-gold);">أوامر صرف المناديب (متابعة اللوجستية — الاعتماد والصرف من المالية)</h3>' +
+            '<button type="button" onclick="loadCourierPayoutOrders().then(function(){if(typeof renderActiveScreen===\x27function\x27)renderActiveScreen();})" style="padding:7px 12px;border-radius:10px;border:1px solid var(--log-border);background:var(--log-surface-2);color:var(--log-text);font-size:12px;font-weight:800;cursor:pointer;">تحديث الأوامر</button>' +
+          '</div>' +
+          '<div class="awsa-payouts-desktop-table" style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;text-align:right;">' +
+            '<thead><tr style="border-bottom:1px solid rgba(212,175,55,0.25);color:var(--log-gold);">' +
+              '<th style="padding:10px;">رقم الأمر</th><th style="padding:10px;">المندوب</th><th style="padding:10px;">الشحنات</th><th style="padding:10px;">المبلغ</th><th style="padding:10px;">الحالة</th><th style="padding:10px;">التاريخ</th><th style="padding:10px;">الإجراء</th>' +
+            '</tr></thead><tbody>' + rowsHtml + '</tbody>' +
+          '</table></div>' +
+          '<div class="awsa-payouts-mobile-list">' + mobileCardsHtml + '</div>' +
+        '</div>';
+    }
+function renderLogisticsModuleHtml() {
       const currentState = typeof state !== 'undefined' ? state : (window.state || {});
       const activeTab = currentState.logisticsTab || 'shipments';
       const orders = Array.isArray(currentState.orders) ? currentState.orders : [];
       const shipments = Array.isArray(currentState.logisticsShipments) ? currentState.logisticsShipments : [];
+      const payoutOrders = Array.isArray(currentState.courierPayoutOrders) ? currentState.courierPayoutOrders : [];
       const couriers = typeof getAvailableCouriersList === 'function' ? getAvailableCouriersList() : [];
+
+      if (!window.__awsaPayoutOrdersLoadedOnce) {
+        window.__awsaPayoutOrdersLoadedOnce = true;
+        loadCourierPayoutOrders().then(function () {
+          const st = typeof state !== 'undefined' ? state : (window.state || {});
+          if (st.logisticsTab === 'payouts' && typeof renderActiveScreen === 'function') {
+            renderActiveScreen();
+          }
+        });
+      }
+
+      const isLightTheme =
+        document.body.classList.contains('light-mode') ||
+        document.body.classList.contains('theme-light') ||
+        document.body.classList.contains('light') ||
+        document.documentElement.getAttribute('data-theme') === 'light' ||
+        document.body.getAttribute('data-theme') === 'light';
+
+      const themeVars = isLightTheme
+        ? {
+            surface: '#ffffff',
+            surface2: '#f8fafc',
+            border: 'rgba(15, 23, 42, 0.14)',
+            text: '#0f172a',
+            muted: '#475569',
+            gold: '#9a7416',
+            goldSoft: 'rgba(180, 140, 35, 0.14)',
+            dropdownBg: '#ffffff',
+            pendingNum: '#0f172a',
+            transitNum: '#0369a1',
+            deliveredNum: '#15803d',
+            unsettledNum: '#9a7416'
+          }
+        : {
+            surface: 'rgba(255, 255, 255, 0.025)',
+            surface2: 'rgba(0, 0, 0, 0.25)',
+            border: 'rgba(255, 255, 255, 0.09)',
+            text: '#f8fafc',
+            muted: '#94a3b8',
+            gold: '#D4AF37',
+            goldSoft: 'rgba(212, 175, 55, 0.16)',
+            dropdownBg: '#141417',
+            pendingNum: '#ffffff',
+            transitNum: '#38bdf8',
+            deliveredNum: '#4ade80',
+            unsettledNum: '#D4AF37'
+          };
 
       const shipByOrder = {};
       shipments.forEach((s) => {
@@ -19126,47 +20521,89 @@ function printLogisticsWaybill(orderId) {
         tabContentHtml = renderLogisticsShipmentsTab(orders, shipments);
       } else if (activeTab === 'couriers') {
         tabContentHtml = renderLogisticsCouriersTab(couriers, shipments);
+      } else if (activeTab === 'payouts') {
+        tabContentHtml = renderLogisticsPayoutOrdersTab(payoutOrders);
       } else if (activeTab === 'settings') {
         tabContentHtml = renderLogisticsSettingsTab();
       }
 
       const shipBtnClass = activeTab === 'shipments' ? 'jarir-primary-btn' : 'jarir-card';
       const courBtnClass = activeTab === 'couriers' ? 'jarir-primary-btn' : 'jarir-card';
+      const payBtnClass = activeTab === 'payouts' ? 'jarir-primary-btn' : 'jarir-card';
       const setBtnClass = activeTab === 'settings' ? 'jarir-primary-btn' : 'jarir-card';
-      const btnStyle = 'padding:10px 18px;border-radius:12px;font-size:13px;font-weight:800;cursor:pointer;';
+      const btnStyle =
+        'padding:10px 18px;border-radius:12px;font-size:13px;font-weight:800;cursor:pointer;color:' +
+        (activeTab === 'shipments' ? '#0b0b0d' : themeVars.text) +
+        ';border:1px solid ' +
+        themeVars.border +
+        ';';
 
       const refreshAction = typeof refreshLogisticsModuleWithFeedback === 'function'
         ? 'refreshLogisticsModuleWithFeedback()'
         : 'loadLogisticsModuleData()';
 
-      const headerHtml = '<div class="jarir-card" style="padding:18px 20px;border-radius:18px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">' +
-        '<div style="display:flex;align-items:center;gap:12px;">' +
-          '<div style="width:44px;height:44px;border-radius:14px;background:rgba(212,175,55,0.16);border:1px solid rgba(212,175,55,0.4);display:flex;align-items:center;justify-content:center;font-size:22px;">🚚</div>' +
-          '<div><h2 style="margin:0;font-size:18px;font-weight:900;color:#D4AF37;">وحدة اللوجستية والتوصيل</h2><p style="margin:2px 0 0;font-size:12px;color:#94a3b8;">إدارة الشحنات، إسناد المناديب، بوالص التوصيل وتسوية العمولات</p></div>' +
-        '</div>' +
-        '<button type="button" id="log-refresh-btn" onclick="' + escapeLogisticsHtml(refreshAction) + '" class="jarir-card" style="padding:9px 14px;border-radius:12px;font-size:12px;font-weight:800;cursor:pointer;border:1px solid rgba(212,175,55,0.35);color:#D4AF37;">🔄 تحديث البيانات</button>' +
-      '</div>';
+      const styleBlock =
+        '<style>' +
+        '.awsa-logistics-root{' +
+          '--log-surface:' + themeVars.surface + ';' +
+          '--log-surface-2:' + themeVars.surface2 + ';' +
+          '--log-border:' + themeVars.border + ';' +
+          '--log-text:' + themeVars.text + ';' +
+          '--log-muted:' + themeVars.muted + ';' +
+          '--log-gold:' + themeVars.gold + ';' +
+          '--log-dropdown-bg:' + themeVars.dropdownBg + ';' +
+        '}' +
+        '.awsa-logistics-root .awsa-log-label{display:block;font-size:12px;font-weight:800;margin-bottom:6px;color:var(--log-text);}' +
+        '.awsa-logistics-root .awsa-log-control{width:100%;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;outline:none;border:1px solid var(--log-border);}' +
+        '.awsa-logistics-root:not(.awsa-log-light) .awsa-log-control{background:#0b0b0d;color:#f8fafc;border-color:#334155;}' +
+        (isLightTheme
+          ? '.awsa-logistics-root .jarir-card{background:#ffffff !important;color:#0f172a !important;border:1px solid rgba(15,23,42,0.14) !important;}' +
+            '.awsa-logistics-root .jarir-primary-btn{color:#0b0b0d !important;}' +
+            '.awsa-logistics-root .awsa-log-label{color:#0f172a !important;}' +
+            '.awsa-logistics-root .awsa-log-control,.awsa-logistics-root input[type="text"],.awsa-logistics-root input[type="number"]{background:#f8fafc !important;color:#0f172a !important;border:1px solid #cbd5e1 !important;}' +
+            '.awsa-logistics-root .awsa-logistics-mobile > div{background:#ffffff !important;border:1px solid rgba(15,23,42,0.15) !important;color:#0f172a !important;}' +
+            '.awsa-logistics-root .awsa-logistics-mobile [style*="grid-template-columns:repeat(2"] > div{background:#f8fafc !important;border:1px solid #cbd5e1 !important;}' +
+            '.awsa-logistics-root .awsa-logistics-mobile [style*="grid-template-columns:repeat(2"] > div > div:first-child{color:#475569 !important;font-weight:700 !important;}' +
+            '.awsa-logistics-root .awsa-logistics-mobile [style*="grid-template-columns:repeat(2"] > div > div:last-child{color:#0f172a !important;}'
+          : '') +
+        '</style>';
 
-      const kpisHtml = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;">' +
-        '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:#94a3b8;">طلبات بانتظار الإسناد</div><div style="font-size:22px;font-weight:900;color:#fff;margin-top:4px;">' + pendingCount + '</div></div>' +
-        '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:#94a3b8;">شحنات قيد التوصيل</div><div style="font-size:22px;font-weight:900;color:#38bdf8;margin-top:4px;">' + inTransitCount + '</div></div>' +
-        '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:#94a3b8;">شحنات مكتملة التسليم</div><div style="font-size:22px;font-weight:900;color:#4ade80;margin-top:4px;">' + deliveredCount + '</div></div>' +
-        '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:#94a3b8;">عمولات غير مسواة</div><div style="font-size:22px;font-weight:900;color:#D4AF37;margin-top:4px;">' + unsettledSum.toLocaleString() + ' <span style="font-size:12px;">ر.ي</span></div></div>' +
-      '</div>';
+      const headerHtml =
+        '<div class="jarir-card" style="padding:18px 20px;border-radius:18px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">' +
+          '<div style="display:flex;align-items:center;gap:12px;">' +
+            '<div style="width:44px;height:44px;border-radius:14px;background:' + themeVars.goldSoft + ';border:1px solid rgba(212,175,55,0.4);display:flex;align-items:center;justify-content:center;font-size:22px;">🚚</div>' +
+            '<div>' +
+              '<h2 style="margin:0;font-size:18px;font-weight:900;color:' + themeVars.gold + ';">وحدة اللوجستية والتوصيل</h2>' +
+              '<p style="margin:2px 0 0;font-size:12px;color:' + themeVars.muted + ';">إدارة الشحنات، إسناد المناديب، بوالص التوصيل وتسوية العمولات</p>' +
+            '</div>' +
+          '</div>' +
+          '<button type="button" id="log-refresh-btn" onclick="' + escapeLogisticsHtml(refreshAction) + '" class="jarir-card" style="padding:9px 14px;border-radius:12px;font-size:12px;font-weight:800;cursor:pointer;border:1px solid rgba(212,175,55,0.45);color:' + themeVars.gold + ';">🔄 تحديث البيانات</button>' +
+        '</div>';
 
-      const tabsHtml = '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
-        '<button type="button" data-log-tab="shipments" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + shipBtnClass + '" style="' + btnStyle + '">📦 الطلبات والبوالص (' + orders.length + ')</button>' +
-        '<button type="button" data-log-tab="couriers" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + courBtnClass + '" style="' + btnStyle + '">🛵 المناديب والعمولات (' + couriers.length + ')</button>' +
-        '<button type="button" data-log-tab="settings" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + setBtnClass + '" style="' + btnStyle + '">⚙️ إعدادات الشحن والتوصيل</button>' +
-      '</div>';
+      const kpisHtml =
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;">' +
+          '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:' + themeVars.muted + ';">طلبات بانتظار الإسناد</div><div style="font-size:22px;font-weight:900;color:' + themeVars.pendingNum + ';margin-top:4px;">' + pendingCount + '</div></div>' +
+          '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:' + themeVars.muted + ';">شحنات قيد التوصيل</div><div style="font-size:22px;font-weight:900;color:' + themeVars.transitNum + ';margin-top:4px;">' + inTransitCount + '</div></div>' +
+          '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:' + themeVars.muted + ';">شحنات مكتملة التسليم</div><div style="font-size:22px;font-weight:900;color:' + themeVars.deliveredNum + ';margin-top:4px;">' + deliveredCount + '</div></div>' +
+          '<div class="jarir-card" style="padding:16px;border-radius:16px;"><div style="font-size:12px;color:' + themeVars.muted + ';">عمولات غير مسواة</div><div style="font-size:22px;font-weight:900;color:' + themeVars.unsettledNum + ';margin-top:4px;">' + Number(unsettledSum || 0).toLocaleString() + ' <span style="font-size:12px;">ر.ي</span></div></div>' +
+        '</div>';
 
-      return '<div dir="rtl" style="display:flex;flex-direction:column;gap:16px;">' +
-        headerHtml +
-        kpisHtml +
-        tabsHtml +
-        tabContentHtml +
-      '</div>';
+      const tabsHtml =
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+          '<button type="button" data-log-tab="shipments" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + shipBtnClass + '" style="' + btnStyle + '">📦 الطلبات والبوالص (' + orders.length + ')</button>' +
+          '<button type="button" data-log-tab="couriers" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + courBtnClass + '" style="padding:10px 18px;border-radius:12px;font-size:13px;font-weight:800;cursor:pointer;color:' + (activeTab === 'couriers' ? '#0b0b0d' : themeVars.text) + ';border:1px solid ' + themeVars.border + ';">🛵 المناديب والعمولات (' + couriers.length + ')</button>' +
+          '<button type="button" data-log-tab="payouts" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + payBtnClass + '" style="padding:10px 18px;border-radius:12px;font-size:13px;font-weight:800;cursor:pointer;color:' + (activeTab === 'payouts' ? '#0b0b0d' : themeVars.text) + ';border:1px solid ' + themeVars.border + ';">💳 أوامر الصرف (' + payoutOrders.length + ')</button>' +
+          '<button type="button" data-log-tab="settings" onclick="switchLogisticsTab(this.getAttribute(\x27data-log-tab\x27))" class="' + setBtnClass + '" style="padding:10px 18px;border-radius:12px;font-size:13px;font-weight:800;cursor:pointer;color:' + (activeTab === 'settings' ? '#0b0b0d' : themeVars.text) + ';border:1px solid ' + themeVars.border + ';">⚙️ إعدادات الشحن والتوصيل</button>' +
+        '</div>';
+
+      return styleBlock +
+        '<div class="awsa-logistics-root' + (isLightTheme ? ' awsa-log-light' : '') + '" dir="rtl" style="display:flex;flex-direction:column;gap:16px;">' +
+          headerHtml +
+          kpisHtml +
+          tabsHtml +
+          tabContentHtml +
+        '</div>';
     }
-    </script>
+   </script>
 </body>
 </html>
