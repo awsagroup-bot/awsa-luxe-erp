@@ -9,11 +9,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="AWSA ERP" />
   <title>AWSA LUXE ERP | مجموعة أوصا التجارية</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
-  <link rel="icon" type="image/png" sizes="512x512" href="./icons/icon-512.png" />
-  <link rel="apple-touch-icon" sizes="192x192" href="./icons/icon-192.png" />
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=2" />
+  <link rel="icon" type="image/png" sizes="512x512" href="./icons/icon-512.png?v=2" />
+  <link rel="apple-touch-icon" sizes="192x192" href="./icons/icon-192.png?v=2" />
   <link rel="manifest" href="./manifest.json" />
-  <!-- Tailwind CSS -->
+    <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Supabase JS SDK -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
@@ -2695,12 +2695,31 @@ async function syncMarketerToCloud(marketerObj) {
       const rowId = normalizeMarketerUuid(marketerObj.id, cleanName);
       marketerObj.id = rowId;
 
+      const hasPos = Boolean(marketerObj.hasPosAccount ?? marketerObj.has_pos_account);
+      const promoCodeRaw = String(marketerObj.promoCode ?? marketerObj.promo_code ?? '').trim().toUpperCase().replace(/\s+/g, '');
+      const benefitTypeRaw = String(marketerObj.benefitType ?? marketerObj.benefit_type ?? 'free_shipping').trim().toLowerCase();
+      const benefitType = benefitTypeRaw === 'fixed_discount' ? 'fixed_discount' : 'free_shipping';
+      const discountAmount = benefitType === 'fixed_discount'
+        ? Math.max(0, Number(marketerObj.discountAmount ?? marketerObj.discount_amount ?? 0) || 0)
+        : 0;
+      const cashierRate = hasPos
+        ? Math.max(0, Math.min(100, Number(marketerObj.cashierCommissionRate ?? marketerObj.cashier_commission_rate ?? marketerObj.commissionRate ?? 0) || 0))
+        : 0;
+      const codeRate = Math.max(0, Math.min(100, Number(marketerObj.codeCommissionRate ?? marketerObj.code_commission_rate ?? (!hasPos ? marketerObj.commissionRate : 0) ?? 0) || 0));
+      const sourceType = String(marketerObj.sourceType ?? marketerObj.source_type ?? (hasPos ? 'internal_staff' : 'external')).trim();
+
       const payload = {
         id: rowId,
         name: cleanName,
         phone: String(marketerObj.phone || '').trim(),
-        commission_rate: Number(marketerObj.commissionRate) || 0,
-        has_pos_account: Boolean(marketerObj.hasPosAccount),
+        commission_rate: Number(marketerObj.commissionRate ?? (hasPos ? cashierRate : codeRate)) || 0,
+        cashier_commission_rate: cashierRate,
+        code_commission_rate: codeRate,
+        promo_code: promoCodeRaw || null,
+        benefit_type: benefitType,
+        discount_amount: discountAmount,
+        source_type: sourceType,
+        has_pos_account: hasPos,
         active: marketerObj.active !== false,
         updated_at: new Date().toISOString()
       };
@@ -2900,12 +2919,43 @@ async function loadMarketersFromCloud() {
               return;
             }
 
+            const hasPos = Boolean(r.has_pos_account);
+            const baseRate = Number(r.commission_rate) || 0;
+            const cashierRate = r.cashier_commission_rate != null
+              ? Number(r.cashier_commission_rate) || 0
+              : (hasPos ? baseRate : 0);
+            const codeRate = r.code_commission_rate != null
+              ? Number(r.code_commission_rate) || 0
+              : (!hasPos ? baseRate : 0);
+            const promoCode = String(r.promo_code || '').trim().toUpperCase().replace(/\s+/g, '');
+            const benefitType = String(r.benefit_type || 'free_shipping').trim().toLowerCase() === 'fixed_discount'
+              ? 'fixed_discount'
+              : 'free_shipping';
+            const discountAmount = benefitType === 'fixed_discount'
+              ? Math.max(0, Number(r.discount_amount) || 0)
+              : 0;
+            const sourceType = String(r.source_type || (hasPos ? 'internal_staff' : 'external')).trim();
+
             const entry = {
               id: r.id,
               name: cleanName,
               phone: r.phone || '',
-              commissionRate: Number(r.commission_rate) || 0,
-              hasPosAccount: Boolean(r.has_pos_account),
+              sourceType,
+              source_type: sourceType,
+              commissionRate: baseRate,
+              commission_rate: baseRate,
+              cashierCommissionRate: hasPos ? cashierRate : 0,
+              cashier_commission_rate: hasPos ? cashierRate : 0,
+              codeCommissionRate: codeRate,
+              code_commission_rate: codeRate,
+              promoCode,
+              promo_code: promoCode || null,
+              benefitType,
+              benefit_type: benefitType,
+              discountAmount,
+              discount_amount: discountAmount,
+              hasPosAccount: hasPos,
+              has_pos_account: hasPos,
               active: true
             };
 
@@ -2913,11 +2963,16 @@ async function loadMarketersFromCloud() {
             if (!prev) {
               cloudMap.set(key, entry);
             } else {
+              const mergedHasPos = Boolean(entry.hasPosAccount || prev.hasPosAccount);
+              const mergedPromo = entry.promoCode || prev.promoCode || '';
               cloudMap.set(key, {
                 ...prev,
                 ...entry,
                 phone: entry.phone || prev.phone || '',
-                hasPosAccount: Boolean(entry.hasPosAccount || prev.hasPosAccount)
+                hasPosAccount: mergedHasPos,
+                has_pos_account: mergedHasPos,
+                promoCode: mergedPromo,
+                promo_code: mergedPromo || null
               });
             }
           });
@@ -2975,7 +3030,7 @@ async function loadMarketersFromCloud() {
         console.warn('loadMarketersFromCloud error:', err);
       }
     }
-    // ---------------------------------------------------------
+      // ---------------------------------------------------------
     // دوال إدارة المسوّقات والدفعات (إضافة + تعديل + حذف + صرف)
     // ---------------------------------------------------------
 function getPosMarketersList() {
@@ -3044,13 +3099,14 @@ function getPosMarketersList() {
 
       return Array.from(map.values()).filter((m) => m.active !== false);
     }
-        async function addOrUpdatePosMarketer(name, commissionRate, phone = '', previousName = '', hasPosAccount = null) {
+async function addOrUpdatePosMarketer(name, commissionRate, phone = '', previousName = '', hasPosAccount = null, extraMeta = {}) {
       ensureMarketersStoreState();
       const isAr = typeof state !== 'undefined' ? state.lang === 'ar' : true;
       const cleanName = String(name || '').trim();
-      const rate = Math.max(0, Math.min(100, Number(commissionRate) || 0));
+      const baseRate = Math.max(0, Math.min(100, Number(commissionRate) || 0));
       if (!cleanName) return null;
 
+      const meta = (extraMeta && typeof extraMeta === 'object') ? extraMeta : {};
       const normNew = cleanName.toLowerCase().replace(/\s+/g, ' ');
       const normPrev = String(previousName || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
@@ -3068,13 +3124,58 @@ function getPosMarketersList() {
         ? Boolean(hasPosAccount)
         : Boolean(primaryExisting?.hasPosAccount ?? primaryExisting?.has_pos_account ?? false);
 
+      const hasCashierComm = Object.prototype.hasOwnProperty.call(meta, 'cashierCommissionRate') ||
+        Object.prototype.hasOwnProperty.call(meta, 'cashier_commission_rate');
+      const cashierRate = hasCashierComm
+        ? Math.max(0, Math.min(100, Number(meta.cashierCommissionRate ?? meta.cashier_commission_rate) || 0))
+        : (resolvedHasPos ? baseRate : Number(primaryExisting?.cashierCommissionRate ?? primaryExisting?.cashier_commission_rate ?? 0) || 0);
+
+      const hasCodeComm = Object.prototype.hasOwnProperty.call(meta, 'codeCommissionRate') ||
+        Object.prototype.hasOwnProperty.call(meta, 'code_commission_rate');
+      const codeRate = hasCodeComm
+        ? Math.max(0, Math.min(100, Number(meta.codeCommissionRate ?? meta.code_commission_rate) || 0))
+        : (!resolvedHasPos ? baseRate : Number(primaryExisting?.codeCommissionRate ?? primaryExisting?.code_commission_rate ?? 0) || 0);
+
+      const rawCode = Object.prototype.hasOwnProperty.call(meta, 'promoCode') || Object.prototype.hasOwnProperty.call(meta, 'promo_code')
+        ? String(meta.promoCode ?? meta.promo_code ?? '').trim().toUpperCase().replace(/\s+/g, '')
+        : String(primaryExisting?.promoCode ?? primaryExisting?.promo_code ?? '').trim().toUpperCase().replace(/\s+/g, '');
+
+      const benefitTypeRaw = String(
+        meta.benefitType ?? meta.benefit_type ?? primaryExisting?.benefitType ?? primaryExisting?.benefit_type ?? 'free_shipping'
+      ).trim().toLowerCase();
+      const benefitType = benefitTypeRaw === 'fixed_discount' ? 'fixed_discount' : 'free_shipping';
+
+      const discountAmount = benefitType === 'fixed_discount'
+        ? Math.max(0, Number(meta.discountAmount ?? meta.discount_amount ?? primaryExisting?.discountAmount ?? primaryExisting?.discount_amount ?? 0) || 0)
+        : 0;
+
+      const sourceType = String(
+        meta.sourceType ?? meta.source_type ?? primaryExisting?.sourceType ?? primaryExisting?.source_type ?? (resolvedHasPos ? 'internal_staff' : 'external')
+      ).trim();
+
+      const effectiveRate = resolvedHasPos
+        ? (cashierRate || baseRate)
+        : (codeRate || baseRate);
+
       const targetRecord = {
         ...(primaryExisting || {}),
         id: targetId,
         name: cleanName,
         phone: phone != null ? String(phone).trim() : (primaryExisting?.phone || ''),
-        commissionRate: rate,
-        commission_rate: rate,
+        sourceType,
+        source_type: sourceType,
+        commissionRate: effectiveRate,
+        commission_rate: effectiveRate,
+        cashierCommissionRate: resolvedHasPos ? cashierRate : 0,
+        cashier_commission_rate: resolvedHasPos ? cashierRate : 0,
+        codeCommissionRate: codeRate,
+        code_commission_rate: codeRate,
+        promoCode: rawCode,
+        promo_code: rawCode || null,
+        benefitType,
+        benefit_type: benefitType,
+        discountAmount,
+        discount_amount: discountAmount,
         hasPosAccount: resolvedHasPos,
         has_pos_account: resolvedHasPos,
         active: true,
@@ -3096,9 +3197,12 @@ function getPosMarketersList() {
           if (!u) return;
           const uKey = String(u.nickname || u.name || u.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
           if (uKey === normNew || (normPrev && uKey === normPrev)) {
-            u.marketerCommissionRate = rate;
-            u.commissionRate = rate;
-            u.commission_rate = rate;
+            u.marketerCommissionRate = effectiveRate;
+            u.commissionRate = effectiveRate;
+            u.commission_rate = effectiveRate;
+            u.cashierCommissionRate = targetRecord.cashierCommissionRate;
+            u.codeCommissionRate = targetRecord.codeCommissionRate;
+            u.promoCode = targetRecord.promoCode;
           }
         });
       }
@@ -3110,7 +3214,7 @@ function getPosMarketersList() {
       }
 
       if (normPrev && normPrev !== normNew && typeof syncMarketerNameToExistingOrders === 'function') {
-        await syncMarketerNameToExistingOrders(previousName, cleanName, rate);
+        await syncMarketerNameToExistingOrders(previousName, cleanName, effectiveRate);
       }
 
       saveMarketersLocalSnapshot();
@@ -3121,8 +3225,11 @@ function getPosMarketersList() {
         updateCashierRevenuesSummary();
       }
       if (typeof showToast === 'function') {
+        const rateSummary = resolvedHasPos
+          ? `كاشير ${targetRecord.cashierCommissionRate}%${rawCode ? ` • كود ${rawCode} (${codeRate}%)` : ''}`
+          : `كود ${rawCode || '-'} (${codeRate}%)`;
         if (cloudRes && cloudRes.ok) {
-          showToast(isAr ? `تم حفظ (${cleanName}) بنسبة ${rate}% في قاعدة البيانات` : `Saved ${cleanName} (${rate}%) to DB`, '✅');
+          showToast(isAr ? `تم حفظ (${cleanName}) — ${rateSummary} في قاعدة البيانات` : `Saved ${cleanName} to DB`, '✅');
         } else {
           const reason = cloudRes && cloudRes.error ? cloudRes.error : 'تحقق من الاتصال بـ Supabase';
           showToast(isAr ? `حُفظ محلياً فقط: ${reason}` : `Saved locally only: ${reason}`, '⚠️');
@@ -3145,6 +3252,17 @@ function openEditMarketerPrompt(marketerName) {
         (m) => normKey(m.name) === normKey(cleanName)
       );
       const currentRate = found ? Number(found.commissionRate) || 0 : 0;
+      const currentCashierRate = found
+        ? Number(found.cashierCommissionRate ?? found.cashier_commission_rate ?? currentRate) || 0
+        : 0;
+      const currentCodeRate = found
+        ? Number(found.codeCommissionRate ?? found.code_commission_rate ?? (!found.hasPosAccount ? currentRate : 0)) || 0
+        : 0;
+      const currentPromoCode = found ? String(found.promoCode ?? found.promo_code ?? '').trim().toUpperCase() : '';
+      const currentBenefitType = String(found?.benefitType ?? found?.benefit_type ?? 'free_shipping') === 'fixed_discount'
+        ? 'fixed_discount'
+        : 'free_shipping';
+      const currentDiscountAmt = found ? Number(found.discountAmount ?? found.discount_amount ?? 0) || 0 : 0;
       const currentPhone = found ? String(found.phone || '') : '';
       const currentHasPos = found ? Boolean(found.hasPosAccount ?? found.has_pos_account) : false;
 
@@ -3155,7 +3273,7 @@ function openEditMarketerPrompt(marketerName) {
       modalEl.id = 'awsa-marketer-edit-modal';
       modalEl.className = 'fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm';
       modalEl.innerHTML = `
-        <div class="w-full max-w-md jarir-card rounded-3xl border border-[#D4AF37]/40 p-5 space-y-4 shadow-2xl">
+        <div class="w-full max-w-md jarir-card rounded-3xl border border-[#D4AF37]/40 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
           <div class="flex items-start justify-between gap-3 border-b border-theme pb-3">
             <div class="flex items-center gap-2.5">
               <div class="w-10 h-10 rounded-2xl bg-[#D4AF37]/15 border border-[#D4AF37]/35 flex items-center justify-center text-base">✏️</div>
@@ -3192,10 +3310,41 @@ function openEditMarketerPrompt(marketerName) {
                 <input id="awsa-edit-mkt-phone" type="tel" value="${escAttr(currentPhone)}"
                   class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle border border-theme focus:border-[#D4AF37] text-xs font-mono font-bold focus:outline-none" />
               </div>
-              <div>
-                <label class="block text-[11px] font-extrabold text-muted mb-1">${isAr ? 'نسبة العمولة % *' : 'Commission % *'}</label>
-                <input id="awsa-edit-mkt-rate" type="number" step="0.5" min="0" max="100" required value="${Number(currentRate) || 0}"
+              <div id="awsa-edit-cashier-rate-wrap" class="${currentHasPos ? '' : 'hidden'}">
+                <label class="block text-[11px] font-extrabold text-muted mb-1">${isAr ? 'نسبة عمولة الكاشير %' : 'POS Commission %'}</label>
+                <input id="awsa-edit-mkt-rate" type="number" step="0.5" min="0" max="100" value="${Number(currentCashierRate) || 0}"
                   class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle border border-theme focus:border-[#D4AF37] text-xs font-black focus:outline-none" />
+              </div>
+            </div>
+
+            <div class="p-3 rounded-2xl jarir-subtle border border-theme/70 space-y-2.5">
+              <div class="text-[11px] font-black jarir-accent-text">${isAr ? 'إعدادات كود المتجر / التطبيق' : 'Store / App Promo Code'}</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block text-[10px] font-extrabold text-muted mb-1">${isAr ? 'كود المسوّق' : 'Promo Code'}</label>
+                  <input id="awsa-edit-mkt-promo-code" type="text" value="${escAttr(currentPromoCode)}" placeholder="AWSA-NOUR"
+                    class="w-full px-3 py-2 rounded-xl bg-black/25 border border-theme text-xs font-mono font-black uppercase focus:outline-none" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-extrabold text-muted mb-1">${isAr ? 'نسبة عمولة الكود %' : 'Code Commission %'}</label>
+                  <input id="awsa-edit-mkt-code-rate" type="number" step="0.5" min="0" max="100" value="${Number(currentCodeRate) || 0}"
+                    class="w-full px-3 py-2 rounded-xl bg-black/25 border border-theme text-xs font-black focus:outline-none" />
+                </div>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block text-[10px] font-extrabold text-muted mb-1">${isAr ? 'ميزة الكود للعميل' : 'Customer Benefit'}</label>
+                  <select id="awsa-edit-mkt-benefit-type"
+                    class="w-full px-3 py-2 rounded-xl bg-black/25 border border-theme text-xs font-bold focus:outline-none">
+                    <option value="free_shipping" ${currentBenefitType === 'free_shipping' ? 'selected' : ''}>${isAr ? 'توصيل مجاني' : 'Free Shipping'}</option>
+                    <option value="fixed_discount" ${currentBenefitType === 'fixed_discount' ? 'selected' : ''}>${isAr ? 'خصم مبلغ محدد' : 'Fixed Discount'}</option>
+                  </select>
+                </div>
+                <div id="awsa-edit-discount-wrap" class="${currentBenefitType === 'fixed_discount' ? '' : 'hidden'}">
+                  <label class="block text-[10px] font-extrabold text-muted mb-1">${isAr ? 'مبلغ الخصم (ر.ي)' : 'Discount Amount'}</label>
+                  <input id="awsa-edit-mkt-discount-amount" type="number" step="any" min="0" value="${Number(currentDiscountAmt) || 0}"
+                    class="w-full px-3 py-2 rounded-xl bg-black/25 border border-theme text-xs font-black focus:outline-none" />
+                </div>
               </div>
             </div>
 
@@ -3216,6 +3365,17 @@ function openEditMarketerPrompt(marketerName) {
 
       const closeModal = () => modalEl.remove();
 
+      const posSelectEl = modalEl.querySelector('#awsa-edit-mkt-has-pos');
+      const benefitSelectEl = modalEl.querySelector('#awsa-edit-mkt-benefit-type');
+      const syncEditVisibility = () => {
+        const hasPosNow = posSelectEl?.value === 'true';
+        const isFixedNow = benefitSelectEl?.value === 'fixed_discount';
+        modalEl.querySelector('#awsa-edit-cashier-rate-wrap')?.classList.toggle('hidden', !hasPosNow);
+        modalEl.querySelector('#awsa-edit-discount-wrap')?.classList.toggle('hidden', !isFixedNow);
+      };
+      posSelectEl?.addEventListener('change', syncEditVisibility);
+      benefitSelectEl?.addEventListener('change', syncEditVisibility);
+
       modalEl.addEventListener('click', (ev) => {
         if (ev.target === modalEl || ev.target.closest('[data-edit-close="1"]')) {
           closeModal();
@@ -3229,6 +3389,12 @@ function openEditMarketerPrompt(marketerName) {
         const nextRateRaw = document.getElementById('awsa-edit-mkt-rate')?.value;
         const nextPhoneRaw = String(document.getElementById('awsa-edit-mkt-phone')?.value || '').trim();
         const nextHasPos = document.getElementById('awsa-edit-mkt-has-pos')?.value === 'true';
+        const nextPromoCode = String(document.getElementById('awsa-edit-mkt-promo-code')?.value || '').trim().toUpperCase().replace(/\s+/g, '');
+        const nextCodeRateRaw = document.getElementById('awsa-edit-mkt-code-rate')?.value;
+        const nextBenefitType = document.getElementById('awsa-edit-mkt-benefit-type')?.value === 'fixed_discount'
+          ? 'fixed_discount'
+          : 'free_shipping';
+        const nextDiscountRaw = document.getElementById('awsa-edit-mkt-discount-amount')?.value;
 
         if (!nextName) {
           if (typeof showToast === 'function') {
@@ -3237,10 +3403,52 @@ function openEditMarketerPrompt(marketerName) {
           return;
         }
 
-        const parsedRate = Number(String(nextRateRaw ?? currentRate).replace(/[^\d.]/g, ''));
-        const safeRate = Number.isFinite(parsedRate) ? Math.max(0, Math.min(100, parsedRate)) : currentRate;
+        if (!nextHasPos && !nextPromoCode) {
+          if (typeof showToast === 'function') {
+            showToast(isAr ? 'أدخل كود المسوّق لأن الحساب بدون كاشير' : 'Enter promo code for non-POS marketer', '⚠️');
+          }
+          return;
+        }
 
-        const saved = await addOrUpdatePosMarketer(nextName, safeRate, nextPhoneRaw, cleanName, nextHasPos);
+        if (nextPromoCode) {
+          const normNext = normKey(nextName);
+          const duplicateOwner = state.posMarketers.find((m) => {
+            const mCode = String(m?.promoCode ?? m?.promo_code ?? '').trim().toUpperCase();
+            return mCode && mCode === nextPromoCode && normKey(m?.name) !== normNext;
+          });
+          if (duplicateOwner) {
+            if (typeof showToast === 'function') {
+              showToast(
+                isAr ? `الكود (${nextPromoCode}) مستخدم مسبقاً للمسوّق (${duplicateOwner.name})` : `Code ${nextPromoCode} already in use`,
+                '⚠️'
+              );
+            }
+            return;
+          }
+        }
+
+        const parsedCashierRate = Number(String(nextRateRaw ?? currentCashierRate).replace(/[^\d.]/g, ''));
+        const safeCashierRate = Number.isFinite(parsedCashierRate) ? Math.max(0, Math.min(100, parsedCashierRate)) : currentCashierRate;
+
+        const parsedCodeRate = Number(String(nextCodeRateRaw ?? currentCodeRate).replace(/[^\d.]/g, ''));
+        const safeCodeRate = Number.isFinite(parsedCodeRate) ? Math.max(0, Math.min(100, parsedCodeRate)) : currentCodeRate;
+
+        const parsedDiscount = Number(String(nextDiscountRaw ?? currentDiscountAmt).replace(/[^\d.]/g, ''));
+        const safeDiscountAmt = nextBenefitType === 'fixed_discount' && Number.isFinite(parsedDiscount)
+          ? Math.max(0, parsedDiscount)
+          : 0;
+
+        const baseRate = nextHasPos ? safeCashierRate : safeCodeRate;
+        const extraMeta = {
+          sourceType: found?.sourceType || found?.source_type || (nextHasPos ? 'internal_staff' : 'external'),
+          cashierCommissionRate: nextHasPos ? safeCashierRate : 0,
+          codeCommissionRate: safeCodeRate,
+          promoCode: nextPromoCode,
+          benefitType: nextBenefitType,
+          discountAmount: safeDiscountAmt
+        };
+
+        const saved = await addOrUpdatePosMarketer(nextName, baseRate, nextPhoneRaw, cleanName, nextHasPos, extraMeta);
 
         if (typeof updateCashierRevenuesSummary === 'function') {
           updateCashierRevenuesSummary();
@@ -3253,7 +3461,7 @@ function openEditMarketerPrompt(marketerName) {
 
       document.body.appendChild(modalEl);
     }
-        function confirmDeleteMarketerModal(marketerName) {
+     function confirmDeleteMarketerModal(marketerName) {
       const isAr = typeof state !== 'undefined' ? state.lang === 'ar' : true;
       const cleanName = String(marketerName || '').trim();
       const escAttr = (v) => (typeof escapeHtmlAttr === 'function'
@@ -3956,6 +4164,23 @@ function openAwsaMarketerPicker(kind) {
             meta: isAr ? 'موظف أو كاشير مسجل في النظام' : 'Registered staff or cashier'
           }
         ];
+      } else if (kind === 'benefit') {
+        const benefitSelect = document.getElementById('rev-mkt-benefit-type');
+        currentValue = String(benefitSelect?.value || 'free_shipping').trim();
+        title = isAr ? 'تحديد ميزة كود المسوّق للعميل' : 'Select Promo Code Benefit';
+        subtitle = isAr ? 'ما الذي يحصل عليه العميل عند إدخال الكود في المتجر؟' : 'What benefit does the customer receive at checkout?';
+        options = [
+          {
+            value: 'free_shipping',
+            label: isAr ? 'توصيل مجاني' : 'Free Shipping',
+            meta: isAr ? 'يُصفّر رسوم الشحن وتظهر رسالة «حصلت على توصيل مجاني»' : 'Waives shipping fee with confirmation message'
+          },
+          {
+            value: 'fixed_discount',
+            label: isAr ? 'خصم مبلغ محدد' : 'Fixed Discount',
+            meta: isAr ? 'يخصم مبلغاً محدداً من إجمالي الطلب' : 'Deducts a fixed amount from order total'
+          }
+        ];
       } else {
         return;
       }
@@ -4029,14 +4254,24 @@ function openAwsaMarketerPicker(kind) {
               ? (isAr ? 'لديه حساب كاشير / موظف' : 'Has POS / Staff Account')
               : (isAr ? 'بدون كاشير (خارجي)' : 'No POS (External)');
           }
+          if (typeof toggleMarketerPromoFields === 'function') toggleMarketerPromoFields();
+        } else if (kind === 'benefit') {
+          const benefitSelect = document.getElementById('rev-mkt-benefit-type');
+          const benefitLabel = document.getElementById('rev-mkt-benefit-label');
+          if (benefitSelect) benefitSelect.value = chosenVal;
+          if (benefitLabel) {
+            benefitLabel.textContent = chosenVal === 'fixed_discount'
+              ? (isAr ? 'ميزة الكود: خصم مبلغ محدد' : 'Benefit: Fixed Discount')
+              : (isAr ? 'ميزة الكود: توصيل مجاني' : 'Benefit: Free Shipping');
+          }
+          if (typeof toggleMarketerPromoFields === 'function') toggleMarketerPromoFields();
         }
         closeModal();
       });
 
       document.body.appendChild(modalEl);
     }
-
-    function handleMarketerStaffSelectChange(selectEl) {
+        function handleMarketerStaffSelectChange(selectEl) {
       const isAr = typeof state !== 'undefined' ? state.lang === 'ar' : true;
       const selectedVal = String(selectEl?.value || '').trim();
       const nameInput = document.getElementById('rev-mkt-name');
@@ -4088,11 +4323,29 @@ async function handleSaveMarketerForm(event) {
       const staffLabel = document.getElementById('rev-mkt-staff-label');
       const posLabel = document.getElementById('rev-mkt-has-pos-label');
 
+      const codeInput = document.getElementById('rev-mkt-promo-code');
+      const codeRateInput = document.getElementById('rev-mkt-code-rate');
+      const benefitSelect = document.getElementById('rev-mkt-benefit-type');
+      const benefitLabel = document.getElementById('rev-mkt-benefit-label');
+      const discountInput = document.getElementById('rev-mkt-discount-amount');
+
       const nameVal = String(nameInput?.value || '').trim();
       const phoneVal = String(phoneInput?.value || '').trim();
-      const rawRate = Number(rateInput?.value ?? 0);
-      const rateVal = Number.isFinite(rawRate) ? Math.max(0, Math.min(100, rawRate)) : 0;
       const hasPosAccount = posSelect ? posSelect.value === 'true' : false;
+      const selectedStaff = String(staffSelect?.value || '').trim();
+
+      const rawCashierRate = Number(rateInput?.value ?? 0);
+      const cashierRateVal = Number.isFinite(rawCashierRate) ? Math.max(0, Math.min(100, rawCashierRate)) : 0;
+
+      const promoCodeVal = String(codeInput?.value || '').trim().toUpperCase().replace(/\s+/g, '');
+      const rawCodeRate = Number(codeRateInput?.value ?? 0);
+      const codeRateVal = Number.isFinite(rawCodeRate) ? Math.max(0, Math.min(100, rawCodeRate)) : 0;
+
+      const benefitTypeVal = benefitSelect?.value === 'fixed_discount' ? 'fixed_discount' : 'free_shipping';
+      const rawDiscount = Number(discountInput?.value ?? 0);
+      const discountAmountVal = benefitTypeVal === 'fixed_discount' && Number.isFinite(rawDiscount)
+        ? Math.max(0, rawDiscount)
+        : 0;
 
       if (!nameVal) {
         if (typeof showToast === 'function') {
@@ -4101,9 +4354,59 @@ async function handleSaveMarketerForm(event) {
         return;
       }
 
+      if (!hasPosAccount && !promoCodeVal) {
+        if (typeof showToast === 'function') {
+          showToast(isAr ? 'أدخل كود المسوّق لطلبات المتجر (لأنه بدون كاشير)' : 'Enter promo code for external marketer', '⚠️');
+        }
+        return;
+      }
+
+      if (promoCodeVal && typeof ensureMarketersStoreState === 'function') {
+        ensureMarketersStoreState();
+        const normName = nameVal.toLowerCase().replace(/\s+/g, ' ');
+        const duplicateCodeOwner = (Array.isArray(state.posMarketers) ? state.posMarketers : []).find((m) => {
+          const mCode = String(m?.promoCode || m?.promo_code || '').trim().toUpperCase();
+          const mName = String(m?.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          return mCode && mCode === promoCodeVal && mName !== normName;
+        });
+        if (duplicateCodeOwner) {
+          if (typeof showToast === 'function') {
+            showToast(
+              isAr ? `الكود (${promoCodeVal}) مستخدم مسبقاً للمسوّق (${duplicateCodeOwner.name})` : `Code ${promoCodeVal} already in use`,
+              '⚠️'
+            );
+          }
+          return;
+        }
+      }
+
+      const baseRate = hasPosAccount ? cashierRateVal : codeRateVal;
+      const extraMeta = {
+        sourceType: selectedStaff ? 'internal_staff' : (hasPosAccount ? 'internal_staff' : 'external'),
+        source_type: selectedStaff ? 'internal_staff' : (hasPosAccount ? 'internal_staff' : 'external'),
+        cashierCommissionRate: hasPosAccount ? cashierRateVal : 0,
+        cashier_commission_rate: hasPosAccount ? cashierRateVal : 0,
+        codeCommissionRate: codeRateVal,
+        code_commission_rate: codeRateVal,
+        promoCode: promoCodeVal,
+        promo_code: promoCodeVal,
+        benefitType: benefitTypeVal,
+        benefit_type: benefitTypeVal,
+        discountAmount: discountAmountVal,
+        discount_amount: discountAmountVal
+      };
+
       const saved = typeof addOrUpdatePosMarketer === 'function'
-        ? await addOrUpdatePosMarketer(nameVal, rateVal, phoneVal, '', hasPosAccount)
+        ? await addOrUpdatePosMarketer(nameVal, baseRate, phoneVal, '', hasPosAccount, extraMeta)
         : null;
+
+      if (typeof window !== 'undefined' && !window.__awsaLastMarketerSyncStatus) {
+        window.__awsaLastMarketerSyncStatus = {
+          ok: Boolean(saved),
+          message: saved ? (isAr ? 'تم الحفظ محلياً (تحقق من مزامنة addOrUpdatePosMarketer)' : 'Saved locally') : '',
+          error: saved ? '' : (isAr ? 'تعذر تأكيد الحفظ من Supabase' : 'Save not confirmed')
+        };
+      }
 
       if (typeof updateCashierRevenuesSummary === 'function') {
         updateCashierRevenuesSummary();
@@ -4113,13 +4416,41 @@ async function handleSaveMarketerForm(event) {
         if (nameInput) nameInput.value = '';
         if (phoneInput) phoneInput.value = '';
         if (rateInput) rateInput.value = '';
+        if (codeInput) codeInput.value = '';
+        if (codeRateInput) codeRateInput.value = '';
+        if (discountInput) discountInput.value = '';
+        if (benefitSelect) benefitSelect.value = 'free_shipping';
+        if (benefitLabel) benefitLabel.textContent = isAr ? 'ميزة الكود: توصيل مجاني' : 'Benefit: Free Shipping';
         if (posSelect) posSelect.value = 'false';
         if (staffSelect) staffSelect.value = '';
         if (staffLabel) staffLabel.textContent = isAr ? 'اختيار من الموظفين (اختياري)' : 'Select Staff (Optional)';
         if (posLabel) posLabel.textContent = isAr ? 'بدون كاشير (خارجي)' : 'No POS (External)';
+        if (typeof toggleMarketerPromoFields === 'function') toggleMarketerPromoFields();
       }
     }
-        function renderMarketersCommissionsTabHtml(isAr = true) {
+        function toggleMarketerPromoFields() {
+      const posVal = document.getElementById('rev-mkt-has-pos')?.value === 'true';
+      const promoBox = document.getElementById('rev-mkt-promo-box');
+      const cashierRateWrap = document.getElementById('rev-mkt-cashier-rate-wrap');
+      const benefitSel = document.getElementById('rev-mkt-benefit-type');
+      const discountWrap = document.getElementById('rev-mkt-discount-wrap');
+      const codeInput = document.getElementById('rev-mkt-promo-code');
+
+      if (cashierRateWrap) cashierRateWrap.classList.toggle('hidden', !posVal);
+      if (promoBox) {
+        promoBox.classList.toggle('hidden', false);
+        if (codeInput) {
+          codeInput.placeholder = !posVal
+            ? 'كود المسوّق * (مثال: AWSA-NOUR)'
+            : 'كود المتجر (اختياري للموظف)';
+        }
+      }
+      if (discountWrap && benefitSel) {
+        discountWrap.classList.toggle('hidden', benefitSel.value !== 'fixed_discount');
+      }
+    }
+
+function renderMarketersCommissionsTabHtml(isAr = true) {
       const acc = typeof computeMarketersAccountingSummary === 'function'
         ? computeMarketersAccountingSummary()
         : { rows: [], totalNetSales: 0, totalNetCommission: 0, totalPaid: 0, totalRemaining: 0 };
@@ -4147,6 +4478,13 @@ async function handleSaveMarketerForm(event) {
           staffCandidates.push(pName);
         }
       });
+
+      const getMarketerMeta = (name) => {
+        const key = String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        return (Array.isArray(state?.posMarketers) ? state.posMarketers : []).find(
+          (m) => String(m?.name || '').trim().toLowerCase().replace(/\s+/g, ' ') === key
+        ) || {};
+      };
 
       return `
         <div class="space-y-4">
@@ -4191,8 +4529,8 @@ async function handleSaveMarketerForm(event) {
 
           <form onsubmit="handleSaveMarketerForm(event)" class="jarir-card rounded-3xl p-4 sm:p-5 border border-theme space-y-3">
             <div>
-              <h3 class="text-sm sm:text-base font-black">${isAr ? 'إضافة أو تحديث مسوّق / جالب عملاء ونسبة العمولة' : 'Add or Update Marketer / Referrer & Commission %'}</h3>
-              <p class="text-[11px] text-muted font-bold">${isAr ? 'يُحفظ محلياً وفي قاعدة البيانات مباشرة، ويُختار اسمه عند البيع في الكاشير' : 'Saved locally & in database immediately, selectable at POS checkout'}</p>
+              <h3 class="text-sm sm:text-base font-black">${isAr ? 'إضافة أو تحديث مسوّق (كاشير / كود متجر)' : 'Add or Update Marketer (POS / Store Code)'}</h3>
+              <p class="text-[11px] text-muted font-bold">${isAr ? 'نسبة منفصلة للكاشير ونسبة منفصلة لكود المتجر مع ميزة التوصيل المجاني أو الخصم' : 'Separate rates for POS and Store promo code with free shipping or fixed discount'}</p>
             </div>
 
             <select id="rev-mkt-staff-select" class="hidden" aria-hidden="true">
@@ -4202,12 +4540,17 @@ async function handleSaveMarketerForm(event) {
               `).join('')}
             </select>
 
-            <select id="rev-mkt-has-pos" class="hidden" aria-hidden="true">
+            <select id="rev-mkt-has-pos" class="hidden" aria-hidden="true" onchange="toggleMarketerPromoFields()">
               <option value="false">false</option>
               <option value="true">true</option>
             </select>
 
-            <div class="grid grid-cols-1 sm:grid-cols-6 gap-2.5">
+            <select id="rev-mkt-benefit-type" class="hidden" aria-hidden="true" onchange="toggleMarketerPromoFields()">
+              <option value="free_shipping">free_shipping</option>
+              <option value="fixed_discount">fixed_discount</option>
+            </select>
+
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
               <button type="button" onclick="openAwsaMarketerPicker('staff')"
                 class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle border border-theme hover:border-[#D4AF37] text-xs font-bold flex items-center justify-between gap-2 transition">
                 <span id="rev-mkt-staff-label" class="truncate">${isAr ? 'اختيار من الموظفين (اختياري)' : 'Select Staff (Optional)'}</span>
@@ -4225,12 +4568,35 @@ async function handleSaveMarketerForm(event) {
 
               <input id="rev-mkt-phone" type="tel" placeholder="${isAr ? 'رقم الجوال (اختياري)' : 'Phone (Optional)'}"
                 class="px-3.5 py-2.5 rounded-2xl jarir-subtle text-xs font-mono font-bold focus:outline-none" />
+            </div>
 
-              <input id="rev-mkt-rate" type="number" step="0.5" min="0" max="100" required placeholder="${isAr ? 'نسبة العمولة % *' : 'Commission % *'}"
+            <div id="rev-mkt-cashier-rate-wrap" class="hidden grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+              <input id="rev-mkt-rate" type="number" step="0.5" min="0" max="100" placeholder="${isAr ? 'نسبة عمولة الكاشير %' : 'POS Commission %'}"
+                class="px-3.5 py-2.5 rounded-2xl jarir-subtle text-xs font-black focus:outline-none border border-[#D4AF37]/30" />
+            </div>
+
+            <div id="rev-mkt-promo-box" class="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-2 border-t border-theme/60">
+              <input id="rev-mkt-promo-code" type="text" placeholder="${isAr ? 'كود المسوّق * (مثال: AWSA-NOUR)' : 'Promo Code (e.g. AWSA-NOUR)'}"
+                class="px-3.5 py-2.5 rounded-2xl jarir-subtle text-xs font-mono font-black uppercase focus:outline-none" />
+
+              <input id="rev-mkt-code-rate" type="number" step="0.5" min="0" max="100" placeholder="${isAr ? 'نسبة عمولة الكود %' : 'Code Commission %'}"
                 class="px-3.5 py-2.5 rounded-2xl jarir-subtle text-xs font-black focus:outline-none" />
 
-              <button type="submit" class="jarir-primary-btn px-4 py-2.5 rounded-2xl text-xs font-black">
-                + ${isAr ? 'حفظ المسوّق / النسبة' : 'Save Marketer'}
+              <button type="button" onclick="openAwsaMarketerPicker('benefit')"
+                class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle border border-theme hover:border-[#D4AF37] text-xs font-bold flex items-center justify-between gap-2 transition">
+                <span id="rev-mkt-benefit-label" class="truncate">${isAr ? 'ميزة الكود: توصيل مجاني' : 'Benefit: Free Shipping'}</span>
+                <span class="jarir-accent-text font-black shrink-0">▾</span>
+              </button>
+
+              <div id="rev-mkt-discount-wrap" class="hidden">
+                <input id="rev-mkt-discount-amount" type="number" step="any" min="0" placeholder="${isAr ? 'مبلغ الخصم (ر.ي)' : 'Discount Amount'}"
+                  class="w-full px-3.5 py-2.5 rounded-2xl jarir-subtle text-xs font-black focus:outline-none" />
+              </div>
+            </div>
+
+            <div class="flex justify-end pt-1">
+              <button type="submit" class="jarir-primary-btn px-5 py-2.5 rounded-2xl text-xs font-black">
+                + ${isAr ? 'حفظ المسوّق والنسبة' : 'Save Marketer & Rates'}
               </button>
             </div>
           </form>
@@ -4244,13 +4610,20 @@ async function handleSaveMarketerForm(event) {
               ${acc.rows.map((r) => {
                 const safeDisplayName = escAttr(r.marketerName);
                 const safeJsName = escJsArg(r.marketerName);
+                const meta = getMarketerMeta(r.marketerName);
+                const promoCode = String(meta.promoCode || meta.promo_code || '').trim();
+                const cashierRate = Number(meta.cashierCommissionRate ?? meta.cashier_commission_rate ?? (r.hasPosAccount ? r.commissionRate : 0)) || 0;
+                const codeRate = Number(meta.codeCommissionRate ?? meta.code_commission_rate ?? (!r.hasPosAccount ? r.commissionRate : 0)) || 0;
                 const typeText = r.hasPosAccount
-                  ? (isAr ? 'حساب كاشير / موظف' : 'POS / Staff')
-                  : (isAr ? 'بدون كاشير' : 'No POS');
+                  ? (promoCode ? (isAr ? 'كاشير + كود' : 'POS + Code') : (isAr ? 'حساب كاشير / موظف' : 'POS / Staff'))
+                  : (isAr ? 'كود متجر (بدون كاشير)' : 'Store Code');
                 return `
                   <div class="jarir-card rounded-3xl p-4 border border-theme space-y-3">
                     <div class="flex items-center justify-between gap-2 pb-2.5 border-b border-theme/60">
-                      <span class="text-sm font-black break-words">${safeDisplayName}</span>
+                      <div>
+                        <span class="text-sm font-black break-words block">${safeDisplayName}</span>
+                        ${promoCode ? `<span class="text-[10px] font-mono font-black jarir-accent-text">${escAttr(promoCode)}</span>` : ''}
+                      </div>
                       <span class="px-2.5 py-1 rounded-xl text-[10px] font-black shrink-0 ${
                         r.hasPosAccount
                           ? 'bg-[#D4AF37]/15 text-[#D4AF37] border border-[#D4AF37]/30'
@@ -4260,12 +4633,12 @@ async function handleSaveMarketerForm(event) {
 
                     <div class="grid grid-cols-3 gap-2 text-center bg-black/20 rounded-2xl p-2.5">
                       <div>
-                        <span class="text-[10px] text-muted font-bold block">${isAr ? 'نسبة العمولة' : 'Rate'}</span>
-                        <span class="text-xs font-mono font-black jarir-accent-text mt-0.5 block">${Number(r.commissionRate) || 0}%</span>
+                        <span class="text-[10px] text-muted font-bold block">${isAr ? 'نسبة الكاشير' : 'POS %'}</span>
+                        <span class="text-xs font-mono font-black jarir-accent-text mt-0.5 block">${r.hasPosAccount ? `${cashierRate}%` : '—'}</span>
                       </div>
                       <div class="border-x border-theme/50">
-                        <span class="text-[10px] text-muted font-bold block">${isAr ? 'الفواتير' : 'Invoices'}</span>
-                        <span class="text-xs font-black mt-0.5 block">${Number(r.invoicesCount) || 0}</span>
+                        <span class="text-[10px] text-muted font-bold block">${isAr ? 'نسبة الكود' : 'Code %'}</span>
+                        <span class="text-xs font-mono font-black text-sky-400 mt-0.5 block">${promoCode ? `${codeRate}%` : '—'}</span>
                       </div>
                       <div>
                         <span class="text-[10px] text-muted font-bold block">${isAr ? 'صافي المبيعات' : 'Net Sales'}</span>
@@ -4314,7 +4687,8 @@ async function handleSaveMarketerForm(event) {
                   <tr class="border-b border-theme text-muted">
                     <th class="py-2.5 px-3 text-start font-black">${isAr ? 'المسوّق' : 'Marketer'}</th>
                     <th class="py-2.5 px-3 text-center font-black">${isAr ? 'النوع' : 'Type'}</th>
-                    <th class="py-2.5 px-3 text-center font-black">${isAr ? 'نسبة العمولة' : 'Commission %'}</th>
+                    <th class="py-2.5 px-3 text-center font-black">${isAr ? 'نسبة الكاشير' : 'POS %'}</th>
+                    <th class="py-2.5 px-3 text-center font-black">${isAr ? 'كود المتجر / النسبة' : 'Store Code / %'}</th>
                     <th class="py-2.5 px-3 text-center font-black">${isAr ? 'الفواتير' : 'Invoices'}</th>
                     <th class="py-2.5 px-3 text-end font-black">${isAr ? 'صافي المبيعات' : 'Net Sales'}</th>
                     <th class="py-2.5 px-3 text-end font-black">${isAr ? 'إجمالي العمولة' : 'Total Commission'}</th>
@@ -4327,11 +4701,21 @@ async function handleSaveMarketerForm(event) {
                   ${acc.rows.map((r) => {
                     const safeDisplayName = escAttr(r.marketerName);
                     const safeJsName = escJsArg(r.marketerName);
+                    const meta = getMarketerMeta(r.marketerName);
+                    const promoCode = String(meta.promoCode || meta.promo_code || '').trim();
+                    const cashierRate = Number(meta.cashierCommissionRate ?? meta.cashier_commission_rate ?? (r.hasPosAccount ? r.commissionRate : 0)) || 0;
+                    const codeRate = Number(meta.codeCommissionRate ?? meta.code_commission_rate ?? (!r.hasPosAccount ? r.commissionRate : 0)) || 0;
+                    const benefit = String(meta.benefitType || meta.benefit_type || 'free_shipping');
+                    const discAmt = Number(meta.discountAmount ?? meta.discount_amount ?? 0) || 0;
+                    const codeBadge = promoCode
+                      ? `<div class="font-mono font-black text-sky-400">${escAttr(promoCode)} (${codeRate}%)</div><div class="text-[10px] text-muted">${benefit === 'fixed_discount' ? (isAr ? `خصم ${discAmt} ر.ي` : `-${discAmt}`) : (isAr ? 'توصيل مجاني' : 'Free shipping')}</div>`
+                      : '—';
                     return `
                       <tr class="border-b border-theme/50 hover:bg-white/[0.02] transition">
                         <td class="py-3 px-3 font-black">${safeDisplayName}</td>
-                        <td class="py-3 px-3 text-center font-bold">${r.hasPosAccount ? (isAr ? 'حساب كاشير' : 'POS Account') : (isAr ? 'بدون كاشير' : 'No POS')}</td>
-                        <td class="py-3 px-3 text-center font-mono font-black jarir-accent-text">${Number(r.commissionRate) || 0}%</td>
+                        <td class="py-3 px-3 text-center font-bold">${r.hasPosAccount ? (promoCode ? (isAr ? 'كاشير + كود' : 'POS + Code') : (isAr ? 'حساب كاشير' : 'POS Account')) : (isAr ? 'بدون كاشير' : 'No POS')}</td>
+                        <td class="py-3 px-3 text-center font-mono font-black jarir-accent-text">${r.hasPosAccount ? `${cashierRate}%` : '—'}</td>
+                        <td class="py-3 px-3 text-center">${codeBadge}</td>
                         <td class="py-3 px-3 text-center font-bold">${Number(r.invoicesCount) || 0}</td>
                         <td class="py-3 px-3 text-end font-bold">${formatMoney(r.netSales)}</td>
                         <td class="py-3 px-3 text-end font-black jarir-accent-text">${formatMoney(r.netCommission)}</td>
@@ -4364,7 +4748,7 @@ async function handleSaveMarketerForm(event) {
         </div>
       `;
     }
-      function renderCashierLedgerHtml(selectedCashier = 'ALL', isAr = true) {
+          function renderCashierLedgerHtml(selectedCashier = 'ALL', isAr = true) {
       const summary = computeCashierRevenuesData(selectedCashier);
       const formatMoney = (val) => (typeof formatYer === 'function' ? formatYer(val, isAr) : `${val} ر.ي`);
 
@@ -8379,7 +8763,14 @@ function computeMarketersAccountingSummary() {
       const summaryMap = new Map();
 
       const normalizeMarketerKey = (val) =>
-        String(val || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        String(val || '')
+          .replace(/\|.*$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+
+      const normalizeCodeKey = (val) =>
+        String(val || '').replace(/\s+/g, '').trim().toUpperCase();
 
       const parseRate = (val, fallback = 0) => {
         if (val === undefined || val === null || val === '') return fallback;
@@ -8390,15 +8781,41 @@ function computeMarketersAccountingSummary() {
       const resolveHasPos = (item) =>
         Boolean(item && (item.hasPosAccount === true || item.has_pos_account === true));
 
+      const resolveMarketerRate = (item) => {
+        if (!item) return 0;
+        const direct = item.commissionRate ?? item.commission_rate;
+        if (direct !== undefined && direct !== null && direct !== '' && parseRate(direct, 0) > 0) {
+          return parseRate(direct, 0);
+        }
+        const codeRate = item.codeCommissionRate ?? item.code_commission_rate;
+        if (codeRate !== undefined && codeRate !== null && codeRate !== '' && parseRate(codeRate, 0) > 0) {
+          return parseRate(codeRate, 0);
+        }
+        const cashierRate = item.cashierCommissionRate ?? item.cashier_commission_rate;
+        if (cashierRate !== undefined && cashierRate !== null && cashierRate !== '' && parseRate(cashierRate, 0) > 0) {
+          return parseRate(cashierRate, 0);
+        }
+        return parseRate(direct, 0);
+      };
+
       const marketerMetaMap = new Map();
+      const marketerByCodeMap = new Map();
+
       marketers.forEach((m) => {
         const mLabel = String(m.name || m.marketerName || m.marketer_name || '').replace(/\s+/g, ' ').trim();
         if (!mLabel) return;
         const key = normalizeMarketerKey(mLabel);
-        const rate = parseRate(m.commissionRate ?? m.commission_rate, 0);
+        const rate = resolveMarketerRate(m);
         const updatedAt = m.rateUpdatedAt || m.commissionRateUpdatedAt || m.updatedAt || null;
         if (!marketerMetaMap.has(key) || rate > 0) {
-          marketerMetaMap.set(key, { rate, updatedAt });
+          marketerMetaMap.set(key, { rate, updatedAt, item: m });
+        }
+
+        const promoCode = normalizeCodeKey(
+          m.promoCode || m.promo_code || m.marketerCode || m.marketer_code || m.code || ''
+        );
+        if (promoCode && (!marketerByCodeMap.has(promoCode) || rate > 0)) {
+          marketerByCodeMap.set(promoCode, { name: mLabel, rate, item: m });
         }
       });
 
@@ -8425,7 +8842,7 @@ function computeMarketersAccountingSummary() {
         } else {
           const existing = summaryMap.get(key);
           const numRate = parseRate(rate, 0);
-          if (forceRate) {
+          if (forceRate && numRate > 0) {
             existing.commissionRate = numRate;
           } else if (numRate > 0 && !existing.commissionRate) {
             existing.commissionRate = numRate;
@@ -8441,18 +8858,19 @@ function computeMarketersAccountingSummary() {
         const mLabel = m.name || m.marketerName || m.marketer_name || '';
         const key = normalizeMarketerKey(mLabel);
         const meta = marketerMetaMap.get(key);
-        const rate = meta ? meta.rate : parseRate(m.commissionRate ?? m.commission_rate, 0);
-        ensureRow(mLabel, rate, resolveHasPos(m), true);
+        const rate = meta ? meta.rate : resolveMarketerRate(m);
+        ensureRow(mLabel, rate, resolveHasPos(m), rate > 0);
       });
 
       const extractMarketerFromNotes = (notesVal) => {
         const txt = String(notesVal || '');
-        if (!txt) return { name: '', rate: 0 };
+        if (!txt) return { name: '', rate: 0, code: '' };
         const match = txt.match(/(?:مسوّق\s*\/\s*مُحيل|مسوق\s*\/\s*محيل|مسوّق|مسوق)\s*:\s*([^(\n—-]+?)(?:\s*\(\s*(\d+(?:\.\d+)?)\s*%\s*\))?(?=\s*(?:—|$|\n))/i);
-        if (!match) return { name: '', rate: 0 };
+        const codeMatch = txt.match(/(?:كود\s*(?:المسوّق|المسوق|الخصم)|promo\s*code)\s*[:=]\s*([A-Za-z0-9_-]+)/i);
         return {
-          name: String(match[1] || '').replace(/\s+/g, ' ').trim(),
-          rate: parseRate(match[2], 0)
+          name: match ? String(match[1] || '').replace(/\s+/g, ' ').trim() : '',
+          rate: match ? parseRate(match[2], 0) : 0,
+          code: codeMatch ? normalizeCodeKey(codeMatch[1]) : ''
         };
       };
 
@@ -8496,6 +8914,10 @@ function computeMarketersAccountingSummary() {
         if (statusStr === 'cancelled' || statusStr === 'canceled') return;
 
         const fromNotes = extractMarketerFromNotes(ord.notes);
+        const orderCodeKey = normalizeCodeKey(
+          ord.promoCode || ord.promo_code || ord.marketerCode || ord.marketer_code || fromNotes.code || ''
+        );
+        const codeMeta = orderCodeKey ? marketerByCodeMap.get(orderCodeKey) : null;
 
         let mName = String(
           ord.marketerName ||
@@ -8504,6 +8926,7 @@ function computeMarketersAccountingSummary() {
           ord.referrerName ||
           ord.referrer_name ||
           fromNotes.name ||
+          codeMeta?.name ||
           ''
         ).trim();
 
@@ -8512,7 +8935,8 @@ function computeMarketersAccountingSummary() {
           ord.marketer_commission_rate ??
           ord.commissionRate ??
           ord.commission_rate ??
-          fromNotes.rate,
+          fromNotes.rate ??
+          codeMeta?.rate,
           0
         );
 
@@ -8564,7 +8988,7 @@ function computeMarketersAccountingSummary() {
         const mKey = normalizeMarketerKey(mName);
         const matchedDef = marketers.find(
           (m) => normalizeMarketerKey(m?.name || m?.marketerName || m?.marketer_name) === mKey
-        );
+        ) || codeMeta?.item;
         const meta = marketerMetaMap.get(mKey);
         const hasDefinedRate = Boolean(meta);
         const definedRate = hasDefinedRate ? parseRate(meta.rate, 0) : 0;
@@ -8581,9 +9005,9 @@ function computeMarketersAccountingSummary() {
 
         const effectiveRate = useHistoricalLock
           ? (hasLockedOrderRate ? mRate : (hasDefinedRate ? definedRate : 0))
-          : (hasDefinedRate ? definedRate : mRate);
+          : (hasDefinedRate && definedRate > 0 ? definedRate : mRate);
 
-        const row = ensureRow(mName, hasDefinedRate ? definedRate : effectiveRate, resolveHasPos(matchedDef), hasDefinedRate);
+        const row = ensureRow(mName, effectiveRate, resolveHasPos(matchedDef), effectiveRate > 0);
         if (!row) return;
 
         const commVal = useHistoricalLock && hasSavedComm
@@ -8634,7 +9058,7 @@ function computeMarketersAccountingSummary() {
         totalRemaining: rows.reduce((s, r) => s + r.remainingAmount, 0)
       };
     }
-      function renderMarketersAccountingHtml(isAr = true) {
+          function renderMarketersAccountingHtml(isAr = true) {
       const acc = computeMarketersAccountingSummary();
       const formatMoney = (val) => (typeof formatYer === 'function' ? formatYer(val, isAr) : `${val} ر.ي`);
 
@@ -9947,6 +10371,23 @@ function resolveSelectedInvoiceMarketer() {
         : (Array.isArray(state?.posMarketers) ? state.posMarketers : []))
         .filter((m) => m && m.active !== false);
 
+      const getPosRate = (m, fallback = 0) => {
+        if (!m) {
+          const n = Number(String(fallback ?? 0).replace(/[^\d.-]/g, ''));
+          return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+        }
+        const raw =
+          m.cashierCommissionRate ??
+          m.cashier_commission_rate ??
+          m.posCommissionRate ??
+          m.pos_commission_rate ??
+          m.commissionRate ??
+          m.commission_rate ??
+          fallback;
+        const n = Number(String(raw ?? 0).replace(/[^\d.-]/g, ''));
+        return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+      };
+
       if (!isManager) {
         if (typeof getActivePosMarketerSelection === 'function') {
           const sel = getActivePosMarketerSelection();
@@ -9959,7 +10400,8 @@ function resolveSelectedInvoiceMarketer() {
               return {
                 marketerId: matched.id || null,
                 marketerName: String(matched.name).trim(),
-                marketerCommissionRate: Number(matched.commissionRate ?? matched.commission_rate ?? sel.commissionRate ?? 0) || 0
+                marketerCommissionRate: getPosRate(matched, sel.commissionRate ?? 0),
+                commissionSource: 'pos_invoice'
               };
             }
           }
@@ -9968,7 +10410,8 @@ function resolveSelectedInvoiceMarketer() {
         return {
           marketerId: null,
           marketerName: '',
-          marketerCommissionRate: 0
+          marketerCommissionRate: 0,
+          commissionSource: 'pos_invoice'
         };
       }
 
@@ -9982,7 +10425,8 @@ function resolveSelectedInvoiceMarketer() {
         return {
           marketerId: matched?.id || null,
           marketerName: matched?.name || chosenFromModal,
-          marketerCommissionRate: Number(matched?.commissionRate ?? matched?.commission_rate ?? 0) || 0
+          marketerCommissionRate: getPosRate(matched, 0),
+          commissionSource: 'pos_invoice'
         };
       }
 
@@ -9995,7 +10439,8 @@ function resolveSelectedInvoiceMarketer() {
           return {
             marketerId: sel.marketerId || matched?.id || null,
             marketerName: String(sel.marketerName).trim(),
-            marketerCommissionRate: Number(sel.commissionRate ?? matched?.commissionRate ?? 0) || 0
+            marketerCommissionRate: getPosRate(matched, sel.commissionRate ?? 0),
+            commissionSource: 'pos_invoice'
           };
         }
       }
@@ -10011,7 +10456,8 @@ function resolveSelectedInvoiceMarketer() {
           return {
             marketerId: matched.id || null,
             marketerName: String(matched.name).trim(),
-            marketerCommissionRate: Number(matched.commissionRate ?? matched.commission_rate ?? 0) || 0
+            marketerCommissionRate: getPosRate(matched, 0),
+            commissionSource: 'pos_invoice'
           };
         }
       }
@@ -10019,10 +10465,11 @@ function resolveSelectedInvoiceMarketer() {
       return {
         marketerId: null,
         marketerName: '',
-        marketerCommissionRate: 0
+        marketerCommissionRate: 0,
+        commissionSource: 'pos_invoice'
       };
     }
-    function getCurrentCashierInfo(isAr = state.lang === 'ar') {
+        function getCurrentCashierInfo(isAr = state.lang === 'ar') {
       const candidates = [
         state.currentUser,
         state.user,
@@ -10409,34 +10856,38 @@ async function confirmAndSaveCustomerInvoice(event) {
         return Number.isFinite(n) ? n : NaN;
       };
 
-      const candidateRates = [
+      const cashierSpecificRates = [
+        parseRate(matchedMarketer?.cashierCommissionRate),
+        parseRate(matchedMarketer?.cashier_commission_rate),
+        parseRate(matchedMarketer?.posCommissionRate),
+        parseRate(matchedMarketer?.pos_commission_rate)
+      ].filter((n) => Number.isFinite(n) && n >= 0);
+
+      const fallbackRates = [
         parseRate(marketerRaw.marketerCommissionRate),
         parseRate(marketerRaw.marketer_commission_rate),
         parseRate(matchedMarketer?.commissionRate),
         parseRate(matchedMarketer?.commission_rate),
-        parseRate(matchedMarketer?.posCommissionRate),
         parseRate(cashier?.commissionRate),
         parseRate(cashier?.commission_rate)
       ].filter((n) => Number.isFinite(n) && n >= 0);
 
-      let resolvedRate = candidateRates.length > 0 ? candidateRates[0] : 0;
-      if (matchedMarketer) {
-        const poolRate = parseRate(matchedMarketer.commissionRate ?? matchedMarketer.commission_rate);
-        if (Number.isFinite(poolRate) && poolRate > 0 && resolvedRate !== poolRate) {
-          console.warn('Marketer commission rate mismatch corrected:', {
-            marketerName,
-            fromResolver: resolvedRate,
-            fromPool: poolRate
-          });
-          resolvedRate = poolRate;
-        }
+      const hasCashierAccount = Boolean(matchedMarketer?.hasPosAccount ?? matchedMarketer?.has_pos_account);
+      let resolvedRate = 0;
+
+      if (hasCashierAccount && cashierSpecificRates.length > 0) {
+        resolvedRate = cashierSpecificRates[0];
+      } else if (fallbackRates.length > 0) {
+        resolvedRate = fallbackRates[0];
       }
+      resolvedRate = Math.max(0, Math.min(100, resolvedRate));
 
       const marketer = {
         ...marketerRaw,
         marketerId: marketerRaw.marketerId || matchedMarketer?.id || cashier?.marketerId || null,
         marketerName,
-        marketerCommissionRate: resolvedRate
+        marketerCommissionRate: resolvedRate,
+        commissionSource: 'pos_invoice'
       };
 
       const custName = (document.getElementById('inv-cust-name').value || '').trim();
@@ -10454,13 +10905,14 @@ async function confirmAndSaveCustomerInvoice(event) {
         ? `فاتورة كاشير — الكاشير: ${resolvedCashierName} — العميل: ${custName}`
         : `POS Invoice — Cashier: ${resolvedCashierName} — ${custName}`;
       const marketerNote = marketer.marketerName
-        ? (isAr ? ` — مسوّق/مُحيل: ${marketer.marketerName} (${marketer.marketerCommissionRate}%)` : ` — Referrer: ${marketer.marketerName}`)
+        ? (isAr ? ` — عمولة كاشير (${marketer.marketerName}): ${marketer.marketerCommissionRate}%` : ` — POS Commission (${marketer.marketerName}): ${marketer.marketerCommissionRate}%`)
         : '';
 
       const posOrderRecord = {
         id: invId,
         dbId: generateUuidV4(),
         source: 'pos',
+        commissionSource: 'pos_invoice',
         invoiceType: 'standard',
         paymentMethod,
         cashierId: cashier?.id || null,
@@ -10514,6 +10966,7 @@ async function confirmAndSaveCustomerInvoice(event) {
         marketerName: marketer.marketerName,
         marketerCommissionRate: marketer.marketerCommissionRate,
         marketerCommissionAmount: commissionAmount,
+        commissionSource: 'pos_invoice',
         customerName: custName,
         phone: custPhone,
         address: custAddress,
@@ -10529,7 +10982,7 @@ async function confirmAndSaveCustomerInvoice(event) {
       renderActiveScreen();
       await saveInvoicePdfDirectlyByCustomerName(issuedInvoice, { openWhatsappAfter: false });
     }
-    function renderFullscreenCustomerCheckout(invData) {
+        function renderFullscreenCustomerCheckout(invData) {
       const safeInvData = invData && typeof invData === 'object' ? invData : {};
       const isAr = state.lang === 'ar';
       const isManager = String(state?.currentUser?.role || '').trim().toLowerCase() === 'general_manager';
@@ -12422,7 +12875,7 @@ function openCourierPayoutModal(order, isAr = state.lang === 'ar') {
       });
     }
 
-    async function handleFinanceCourierPayoutDecision(orderId, decision) {
+async function handleFinanceCourierPayoutDecision(orderId, decision) {
       const isAr = state.lang === 'ar';
       if (!canApproveCourierPayouts()) {
         if (typeof showToast === 'function') {
@@ -12570,6 +13023,76 @@ function openCourierPayoutModal(order, isAr = state.lang === 'ar') {
           await client.from('logistics_shipments').update({ payout_status: 'pending_approval', updated_at: nowIso }).in('id', shipIds);
         }
         if (typeof showToast === 'function') showToast(isAr ? 'تمت إعادة الأمر إلى بانتظار اعتماد المدير المالي' : 'Reopened for approval', 'ℹ️');
+      } else if (decision === 'delete') {
+        const wasPaid = normalizeCourierPayoutOrderStatus(target.status) === 'paid';
+        const confirmed = typeof askActionConfirmation === 'function'
+          ? await askActionConfirmation({
+              type: 'delete',
+              title: isAr ? 'حذف أمر الصرف والمصروف المرتبط' : 'Delete Payout Order & Expense',
+              message: isAr
+                ? `حذف أمر ${orderNo} للمندوب ${target.courier_name} بمبلغ ${amtText}${wasPaid ? ' مع إلغاء ترحيل المصروف التشغيلي وإعادة الشحنات لغير المسواة' : ''}؟`
+                : `Delete payout order ${orderNo} (${amtText})?`,
+              meta: `${target.courier_name || ''} • ${amtText}`,
+              confirmText: isAr ? 'حذف نهائي' : 'Delete',
+              cancelText: isAr ? 'إلغاء' : 'Cancel'
+            })
+          : confirm(isAr ? `حذف أمر الصرف ${orderNo} نهائياً؟` : `Delete payout order ${orderNo}?`);
+        if (!confirmed) return;
+
+        // 1) إزالة القيد التشغيلي المرتبط من operatingExpenses (و expenses إن وُجد)
+        const matchTokens = [
+          String(target.id || ''),
+          String(target.payout_number || ''),
+          String(target.order_number || '')
+        ].filter(Boolean);
+
+        const isLinkedExpense = (exp) => {
+          const ref = String(exp?.reference_id || exp?.payout_order_id || exp?.source_id || exp?.dbId || '');
+          const title = String(exp?.title || exp?.description || exp?.name || '');
+          return (
+            (exp?.source === 'courier_payout' && matchTokens.some((t) => ref === t || title.includes(t))) ||
+            matchTokens.some((t) => t.length >= 6 && (ref === t || title.includes(t)))
+          );
+        };
+
+        if (Array.isArray(state.operatingExpenses)) {
+          state.operatingExpenses = state.operatingExpenses.filter((exp) => !isLinkedExpense(exp));
+        }
+        if (Array.isArray(state.expenses)) {
+          state.expenses = state.expenses.filter((exp) => !isLinkedExpense(exp));
+        }
+
+        // 2) حذف أمر الصرف من Supabase
+        const { error: delErr } = await client
+          .from('courier_payout_orders')
+          .delete()
+          .eq('id', orderId);
+        if (delErr) {
+          if (typeof showToast === 'function') {
+            showToast(isAr ? `تعذر حذف أمر الصرف: ${delErr.message || 'تحقق من الصلاحيات'}` : 'Failed to delete payout order', '⚠️');
+          }
+          return;
+        }
+
+        // 3) إرجاع الشحنات المرتبطة إلى غير مسواة
+        if (shipIds.length) {
+          await client
+            .from('logistics_shipments')
+            .update({
+              is_settled: false,
+              settled_at: null,
+              payout_status: 'unsettled',
+              payout_order_id: null,
+              updated_at: nowIso
+            })
+            .in('id', shipIds);
+        }
+
+        state.courierPayoutOrders = list.filter((o) => String(o.id) !== String(orderId));
+        window.courierPayoutOrders = state.courierPayoutOrders;
+        if (typeof showToast === 'function') {
+          showToast(isAr ? 'تم حذف أمر الصرف وإلغاء أثره المالي' : 'Payout order deleted', '✅');
+        }
       }
 
       await hydrateCourierPayoutOrdersFromSupabase();
@@ -12578,7 +13101,7 @@ function openCourierPayoutModal(order, isAr = state.lang === 'ar') {
       }
       if (typeof persistAppState === 'function') persistAppState();
       if (typeof renderActiveScreen === 'function') renderActiveScreen();
-    }
+    }    
 function renderFinanceCourierPayoutsTab(isAr = state.lang === 'ar') {
       const escHtml = (v) => (typeof escapeHtmlAttr === 'function'
         ? escapeHtmlAttr(String(v ?? ''))
@@ -12616,6 +13139,65 @@ function renderFinanceCourierPayoutsTab(isAr = state.lang === 'ar') {
       const pendingSum = pendingOrders.reduce((s, o) => s + (Number(o.total_amount) || 0), 0);
       const paidSum = paidOrders.reduce((s, o) => s + (Number(o.total_amount) || 0), 0);
 
+      const deleteBtnHtml = (orderId, extraCls = '') => `
+        <button type="button" onclick="handleFinanceCourierPayoutDecision('${escHtml(orderId)}', 'delete')"
+          class="px-2.5 py-1.5 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 hover:bg-red-500/25 text-[11px] font-black text-center ${extraCls}"
+          title="${isAr ? 'حذف أمر الصرف والمصروف المرتبط' : 'Delete payout order & linked expense'}">
+          🗑️ ${isAr ? 'حذف' : 'Delete'}
+        </button>
+      `;
+
+      const renderMobileActions = (o, st) => {
+        const safeId = escHtml(o.id);
+        if (st === 'pending_approval') {
+          return `
+            <div class="grid grid-cols-3 gap-1.5 pt-0.5">
+              <button type="button" onclick="handleFinanceCourierPayoutDecision('${safeId}', 'approve')"
+                class="jarir-primary-btn py-2 px-2 rounded-xl text-[11px] font-black text-center">
+                ✓ ${isAr ? 'اعتماد' : 'Approve'}
+              </button>
+              <button type="button" onclick="handleFinanceCourierPayoutDecision('${safeId}', 'reject')"
+                class="py-2 px-2 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 hover:bg-red-500/25 text-[11px] font-black text-center">
+                ✕ ${isAr ? 'رفض' : 'Reject'}
+              </button>
+              ${deleteBtnHtml(o.id, 'py-2')}
+            </div>
+          `;
+        }
+        if (st === 'approved') {
+          return `
+            <div class="grid grid-cols-3 gap-1.5 pt-0.5">
+              <button type="button" onclick="handleFinanceCourierPayoutDecision('${safeId}', 'pay')"
+                class="py-2 px-2 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 text-[11px] font-black text-center">
+                💸 ${isAr ? 'صرف' : 'Pay'}
+              </button>
+              <button type="button" onclick="handleFinanceCourierPayoutDecision('${safeId}', 'reopen')"
+                class="py-2 px-2 rounded-xl jarir-subtle border border-theme text-[11px] font-black text-center">
+                ↺ ${isAr ? 'إلغاء' : 'Reopen'}
+              </button>
+              ${deleteBtnHtml(o.id, 'py-2')}
+            </div>
+          `;
+        }
+        if (st === 'rejected') {
+          return `
+            <div class="grid grid-cols-2 gap-2 pt-0.5">
+              <button type="button" onclick="handleFinanceCourierPayoutDecision('${safeId}', 'reopen')"
+                class="py-2 px-2.5 rounded-xl jarir-subtle border border-theme hover:border-[#D4AF37] text-[11px] font-black text-center">
+                ↺ ${isAr ? 'إعادة للمراجعة' : 'Reopen'}
+              </button>
+              ${deleteBtnHtml(o.id, 'py-2')}
+            </div>
+          `;
+        }
+        return `
+          <div class="flex items-center justify-between gap-2 pt-0.5">
+            <span class="text-[11px] text-muted font-bold truncate">${o.payment_reference ? escHtml(o.payment_reference) : (isAr ? 'مغلق' : 'Closed')}</span>
+            ${deleteBtnHtml(o.id, 'py-2 px-3 shrink-0')}
+          </div>
+        `;
+      };
+
       return `
         <div class="jarir-card rounded-3xl p-4 sm:p-6 space-y-4 border border-theme">
           <div class="flex flex-wrap items-center justify-between gap-3">
@@ -12648,7 +13230,47 @@ function renderFinanceCourierPayoutsTab(isAr = state.lang === 'ar') {
                 : (isAr ? 'لا توجد أوامر صرف مناديب واردة من اللوجستية حالياً' : 'No courier payout orders received yet')}
             </div>
           ` : `
-            <div class="overflow-x-auto">
+            <!-- عرض الجوال / الأندرويد فقط: صفّان مرتبان لكل أمر -->
+            <div class="sm:hidden space-y-3">
+              ${orders.map((o) => {
+                const st = normalizeCourierPayoutOrderStatus(o.status);
+                const badge = formatCourierPayoutOrderBadge(st, isAr);
+                const shipCount = Array.isArray(o.shipment_ids) ? o.shipment_ids.length : (Number(o.shipments_count) || 0);
+                const orderNumber = o.payout_number || o.order_number || o.id;
+
+                return `
+                  <div class="rounded-2xl p-3.5 jarir-subtle border border-theme space-y-2.5">
+                    <!-- الصف الأول: رقم الأمر + المبلغ + الحالة -->
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="min-w-0 space-y-1">
+                        <div class="text-xs font-mono font-black break-all">${escHtml(orderNumber)}</div>
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-xl text-[10px] font-black ${badge.cls}">
+                          ${badge.text}
+                        </span>
+                      </div>
+                      <div class="text-xs font-black jarir-accent-text shrink-0 text-end">
+                        ${fmtAmt(o.total_amount || 0)}
+                      </div>
+                    </div>
+
+                    <!-- الصف الثاني: المندوب والشحنات والملاحظات + الإجراء -->
+                    <div class="pt-2 border-t border-theme/50 flex flex-col gap-2">
+                      <div class="text-[11px] font-bold space-y-0.5">
+                        <div class="text-xs font-black break-words">${escHtml(o.courier_name || '—')}</div>
+                        <div class="text-muted">${shipCount} ${isAr ? 'شحنة' : 'shipments'}</div>
+                        ${o.approved_by ? `<div class="text-[10px] text-muted">${isAr ? 'بواسطة:' : 'By:'} ${escHtml(o.approved_by)}</div>` : ''}
+                        ${o.rejection_reason ? `<div class="text-[10px] text-red-400 break-words">${escHtml(o.rejection_reason)}</div>` : ''}
+                      </div>
+
+                      ${renderMobileActions(o, st)}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+
+            <!-- عرض الكمبيوتر والتابلت: الجدول الأصلي كما هو -->
+            <div class="hidden sm:block overflow-x-auto">
               <table class="w-full text-start border-collapse">
                 <thead>
                   <tr class="border-b border-theme text-[11px] text-muted font-extrabold">
@@ -12690,6 +13312,7 @@ function renderFinanceCourierPayoutsTab(isAr = state.lang === 'ar') {
                                 class="px-2.5 py-1.5 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 hover:bg-red-500/25 text-[11px] font-black">
                                 ✕ ${isAr ? 'رفض' : 'Reject'}
                               </button>
+                              ${deleteBtnHtml(o.id)}
                             </div>
                           ` : st === 'approved' ? `
                             <div class="inline-flex items-center justify-end gap-1.5">
@@ -12701,14 +13324,21 @@ function renderFinanceCourierPayoutsTab(isAr = state.lang === 'ar') {
                                 class="px-2.5 py-1.5 rounded-xl jarir-subtle border border-theme text-[11px] font-black">
                                 ↺ ${isAr ? 'إلغاء' : 'Reopen'}
                               </button>
+                              ${deleteBtnHtml(o.id)}
                             </div>
                           ` : st === 'rejected' ? `
-                            <button type="button" onclick="handleFinanceCourierPayoutDecision('${escHtml(o.id)}', 'reopen')"
-                              class="px-2.5 py-1.5 rounded-xl jarir-subtle border border-theme hover:border-[#D4AF37] text-[11px] font-black">
-                              ↺ ${isAr ? 'إعادة للمراجعة' : 'Reopen'}
-                            </button>
+                            <div class="inline-flex items-center justify-end gap-1.5">
+                              <button type="button" onclick="handleFinanceCourierPayoutDecision('${escHtml(o.id)}', 'reopen')"
+                                class="px-2.5 py-1.5 rounded-xl jarir-subtle border border-theme hover:border-[#D4AF37] text-[11px] font-black">
+                                ↺ ${isAr ? 'إعادة للمراجعة' : 'Reopen'}
+                              </button>
+                              ${deleteBtnHtml(o.id)}
+                            </div>
                           ` : `
-                            <span class="text-[11px] text-muted font-bold">${o.payment_reference ? escHtml(o.payment_reference) : (isAr ? 'مغلق' : 'Closed')}</span>
+                            <div class="inline-flex items-center justify-end gap-2">
+                              <span class="text-[11px] text-muted font-bold">${o.payment_reference ? escHtml(o.payment_reference) : (isAr ? 'مغلق' : 'Closed')}</span>
+                              ${deleteBtnHtml(o.id)}
+                            </div>
                           `}
                         </td>
                       </tr>
@@ -14211,7 +14841,7 @@ async function refreshFinanceDataFromSource(btnEl = null) {
       }
     }
 
-    function renderFinanceMarketerPayoutsTab(isAr = state.lang === 'ar') {
+function renderFinanceMarketerPayoutsTab(isAr = state.lang === 'ar') {
       const escHtml = (v) => (typeof escapeHtmlAttr === 'function'
         ? escapeHtmlAttr(String(v ?? ''))
         : String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
@@ -14245,7 +14875,64 @@ async function refreshFinanceDataFromSource(btnEl = null) {
               ${isAr ? 'لا توجد طلبات أو دفعات عمولات مسجلة حالياً' : 'No commission payout requests recorded yet'}
             </div>
           ` : `
-            <div class="overflow-x-auto">
+            <!-- عرض الجوال / الأندرويد فقط: صفّان مرتبان لكل مسوّق -->
+            <div class="sm:hidden space-y-3">
+              ${payouts.map((p) => {
+                const st = normalizeMarketerPayoutStatus(p.status);
+                const badge = formatMarketerPayoutStatusBadge(st, isAr);
+                const dateStr = escHtml(p.date || p.payoutDate || p.payout_date || '');
+                const noteStr = escHtml(p.note || '');
+                const marketerName = escHtml(p.marketerName || p.marketer_name || '—');
+                const safeId = escHtml(p.id);
+
+                return `
+                  <div class="rounded-2xl p-3.5 jarir-subtle border border-theme space-y-2.5">
+                    <!-- الصف الأول: الاسم + المبلغ + الحالة -->
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="min-w-0 space-y-1">
+                        <div class="text-sm font-black break-words">${marketerName}</div>
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-xl text-[10px] font-black ${badge.cls}">
+                          ${badge.text}
+                        </span>
+                      </div>
+                      <div class="text-xs font-black jarir-accent-text shrink-0 text-end">
+                        ${fmtAmt(p.amount || 0)}
+                      </div>
+                    </div>
+
+                    <!-- الصف الثاني: التاريخ والملاحظات + الإجراء -->
+                    <div class="pt-2 border-t border-theme/50 flex flex-col gap-2">
+                      <div class="text-[11px] text-muted font-bold space-y-0.5">
+                        <div>${dateStr || '—'}</div>
+                        ${noteStr ? `<div class="text-[10px] opacity-85 break-words">${noteStr}</div>` : ''}
+                        ${p.approvedBy ? `<div class="text-[10px] text-muted">${isAr ? 'بواسطة:' : 'By:'} ${escHtml(p.approvedBy)}</div>` : ''}
+                      </div>
+
+                      ${st === 'pending' ? `
+                        <div class="grid grid-cols-2 gap-2 pt-0.5">
+                          <button type="button" onclick="handleFinanceMarketerPayoutDecision('${safeId}', 'paid')"
+                            class="jarir-primary-btn py-2 px-3 rounded-xl text-[11px] font-black text-center">
+                            ✓ ${isAr ? 'صرف' : 'Pay'}
+                          </button>
+                          <button type="button" onclick="handleFinanceMarketerPayoutDecision('${safeId}', 'rejected')"
+                            class="py-2 px-3 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 hover:bg-red-500/25 text-[11px] font-black text-center">
+                            ✕ ${isAr ? 'رفض' : 'Reject'}
+                          </button>
+                        </div>
+                      ` : `
+                        <button type="button" onclick="handleFinanceMarketerPayoutDecision('${safeId}', 'pending')"
+                          class="w-full py-2 px-3 rounded-xl jarir-subtle border border-theme hover:border-[#D4AF37] text-[11px] font-black text-center">
+                          ↺ ${isAr ? 'إلغاء' : 'Cancel'}
+                        </button>
+                      `}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+
+            <!-- عرض الكمبيوتر والتابلت: الجدول الأصلي كما هو -->
+            <div class="hidden sm:block overflow-x-auto">
               <table class="w-full text-start border-collapse">
                 <thead>
                   <tr class="border-b border-theme text-[11px] text-muted font-extrabold">
@@ -14305,8 +14992,7 @@ async function refreshFinanceDataFromSource(btnEl = null) {
         </div>
       `;
     }
-
-    async function approvePayrollRunFromFinance(salaryMonth) {
+        async function approvePayrollRunFromFinance(salaryMonth) {
       const isAr = state.lang === 'ar';
       if (!Array.isArray(state.payrollRuns)) state.payrollRuns = [];
       const run = state.payrollRuns.find((r) => r.salary_month === salaryMonth);
@@ -14624,8 +15310,7 @@ async function refreshFinanceDataFromSource(btnEl = null) {
         </div>
       `;
     }
-
-    function renderFinanceModule(isAr) {
+function renderFinanceModule(isAr) {
       const isFinanceReturnOrder = (o) => {
         if (!o) return false;
         const invType = String(o.invoiceType || o.invoice_type || '').trim().toLowerCase();
@@ -14764,7 +15449,9 @@ async function refreshFinanceDataFromSource(btnEl = null) {
             </div>
           </div>
 
-          <div class="flex items-center gap-2 overflow-x-auto no-scrollbar">
+          <div id="finance-subtabs-strip" data-awsa-drag-scroll="true"
+            onmousedown="if(event.button===0 && window.matchMedia && window.matchMedia('(pointer: fine)').matches){const el=this;const startX=event.clientX;const startScroll=el.scrollLeft;let moved=false;const onMove=(ev)=>{const dx=ev.clientX-startX;if(Math.abs(dx)>4){moved=true;el.scrollLeft=startScroll-dx;}};const onUp=()=>{document.removeEventListener('mousemove',onMove);document.removeEventListener('mouseup',onUp);if(moved){const block=(ce)=>{ce.preventDefault();ce.stopPropagation();};document.addEventListener('click',block,true);setTimeout(()=>document.removeEventListener('click',block,true),30);}};document.addEventListener('mousemove',onMove);document.addEventListener('mouseup',onUp);}"
+            class="flex items-center gap-2 overflow-x-auto no-scrollbar cursor-grab active:cursor-grabbing pb-1 select-none">
             <button type="button" onclick="switchFinanceTab('overview')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'overview' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'الملخص والمصروفات' : 'Overview & Expenses'}</button>
             <button type="button" onclick="switchFinanceTab('purchases')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'purchases' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'المشتريات ومرتجع المشتريات' : 'Purchases & Returns'} (${purchasesList.length})</button>
             <button type="button" onclick="switchFinanceTab('returns')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'returns' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'سجل المرتجعات' : 'Returns Log'} (${returnTransactions.length})</button>
@@ -14887,7 +15574,7 @@ async function refreshFinanceDataFromSource(btnEl = null) {
         </div>
       `;
     }
-        // =========================================================
+            // =========================================================
     // 10. الموارد البشرية (إضافة + صفحة تفاصيل مستقلة للتعديل والحذف)
     // =========================================================
     function resolveHrSupabaseClient() {
@@ -16129,7 +16816,7 @@ async function saveMonthlyPayrollRun(status = 'pending') {
       `;
     }
 
-    function renderHrSheetTabView(isAr, rows) {
+function renderHrSheetTabView(isAr, rows) {
       return `
         <div class="space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
@@ -16144,7 +16831,58 @@ async function saveMonthlyPayrollRun(status = 'pending') {
             </div>
           </div>
 
-          <div class="overflow-x-auto rounded-2xl jarir-subtle">
+          <!-- عرض الجوال / الأندرويد فقط: صفّان مرتبان لكل موظف -->
+          <div class="sm:hidden space-y-3">
+            ${rows.length === 0 ? `
+              <div class="p-8 rounded-2xl jarir-subtle text-center text-xs text-muted font-bold">
+                ${isAr ? 'لا يوجد موظفون لعرض مسير الرواتب' : 'No employees found'}
+              </div>
+            ` : rows.map((r) => `
+              <div class="rounded-2xl p-3.5 jarir-subtle border border-theme space-y-2.5">
+                <!-- الصف الأول: الموظف + صافي الراتب -->
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0 space-y-0.5">
+                    <div class="text-sm font-black break-words">${escapeHtmlAttr(r.name)}</div>
+                    <div class="text-[11px] text-muted font-mono break-words">${escapeHtmlAttr(r.empCode)} • ${escapeHtmlAttr(r.jobTitle || '')}</div>
+                  </div>
+                  <div class="text-end shrink-0">
+                    <div class="text-[10px] text-muted font-bold">${isAr ? 'صافي الراتب' : 'Net'}</div>
+                    <div class="text-xs font-mono font-black jarir-accent-text">${formatYer(r.netSalary, isAr)}</div>
+                  </div>
+                </div>
+
+                <!-- الصف الثاني: التفاصيل المالية + زر + حركة -->
+                <div class="pt-2 border-t border-theme/50 space-y-2">
+                  <div class="grid grid-cols-2 gap-1.5 text-[11px] font-bold">
+                    <div>
+                      <span class="text-muted">${isAr ? 'الأساسي:' : 'Base:'}</span>
+                      <span class="font-mono">${formatYer(r.baseSalary, isAr)}</span>
+                    </div>
+                    <div class="text-emerald-400">
+                      <span>${isAr ? 'مكافآت:' : 'Bonuses:'}</span>
+                      <span class="font-mono">+${formatYer(r.bonuses, isAr)}</span>
+                    </div>
+                    <div class="text-red-400">
+                      <span>${isAr ? 'خصومات:' : 'Deductions:'}</span>
+                      <span class="font-mono">-${formatYer(r.deductions, isAr)}</span>
+                    </div>
+                    <div class="text-amber-400">
+                      <span>${isAr ? 'السلف:' : 'Advances:'}</span>
+                      <span class="font-mono">-${formatYer(r.advances, isAr)}</span>
+                    </div>
+                  </div>
+
+                  <button type="button" onclick="openPayrollTransactionTabForEmployee('${escapeHtmlAttr(r.emp.id)}', 'advance')"
+                    class="w-full py-2 px-3 rounded-xl jarir-card border border-theme hover:border-[#D4AF37] text-xs font-black text-center">
+                    + ${isAr ? 'حركة' : 'Add'}
+                  </button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+
+          <!-- عرض الكمبيوتر والتابلت: الجدول الأصلي كما هو -->
+          <div class="hidden sm:block overflow-x-auto rounded-2xl jarir-subtle">
             <table class="w-full text-start border-collapse text-xs sm:text-sm">
               <thead>
                 <tr class="border-b border-theme text-[11px] sm:text-xs text-muted font-black">
@@ -18433,7 +19171,7 @@ async function loadLogisticsModuleData(options) {
     }
 
     const [settingsRes, shipmentsRes] = await Promise.all([
-      client.from('logistics_settings').select('*').limit(1).maybeSingle(),
+      client.from('logistics_settings').select('*').order('id', { ascending: true }).limit(1).maybeSingle(),
       client.from('logistics_shipments').select('*').order('created_at', { ascending: false })
     ]);
 
@@ -18441,7 +19179,14 @@ async function loadLogisticsModuleData(options) {
     if (shipmentsRes.error) throw shipmentsRes.error;
 
     if (settingsRes.data) {
-      currentState.logisticsSettings = { ...currentState.logisticsSettings, ...settingsRes.data };
+      const normalized = typeof normalizeLogisticsSettingsRow === 'function'
+        ? normalizeLogisticsSettingsRow(settingsRes.data)
+        : { ...(currentState.logisticsSettings || {}), ...settingsRes.data };
+      currentState.logisticsSettings = normalized;
+      if (typeof window !== 'undefined') {
+        window.state = window.state || currentState;
+        window.state.logisticsSettings = normalized;
+      }
     }
     currentState.logisticsShipments = Array.isArray(shipmentsRes.data) ? shipmentsRes.data : [];
 
@@ -19576,10 +20321,12 @@ function printLogisticsWaybill(orderId) {
 // =========================================================
     // وحدة اللوجستية والتوصيل - الجزء 4: الإعدادات وتبويب الطلبات
     // =========================================================
-    async function saveLogisticsSettings(event) {
+async function saveLogisticsSettings(event) {
       if (event) event.preventDefault();
 
-      const currentState = typeof state !== 'undefined' ? state : (window.state || {});
+      const currentState = typeof getLogisticsState === 'function'
+        ? getLogisticsState()
+        : (typeof state !== 'undefined' ? state : (window.state || {}));
       const client = typeof getLogisticsSupabaseClient === 'function'
         ? getLogisticsSupabaseClient()
         : (typeof sb !== 'undefined' ? sb : window.sb);
@@ -19595,8 +20342,8 @@ function printLogisticsWaybill(orderId) {
       const shippingModeVal = document.getElementById('log-set-mode')?.value || 'free';
       const commTypeVal = document.getElementById('log-set-comm-type')?.value || 'percentage';
       const thirdPartyEnabled = Boolean(document.getElementById('log-set-3pl-enabled')?.checked);
-      const thirdPartyProviderVal = document.getElementById('log-set-3pl-provider')?.value || 'internal';
-      const providerVal = thirdPartyEnabled ? thirdPartyProviderVal : 'internal';
+      const thirdPartyProviderVal = document.getElementById('log-set-3pl-provider')?.value || 'none';
+      const providerVal = thirdPartyEnabled && thirdPartyProviderVal !== 'none' ? thirdPartyProviderVal : 'internal';
       const nowIso = new Date().toISOString();
 
       const dbPayload = {
@@ -19609,25 +20356,22 @@ function printLogisticsWaybill(orderId) {
         updated_at: nowIso
       };
 
-      const uiSnapshot = {
-        ...dbPayload,
-        shipping_mode: shippingModeVal,
-        fixed_shipping_fee: dbPayload.delivery_fee_amount,
-        default_commission_type: commTypeVal,
-        default_commission_rate: dbPayload.default_courier_commission_value,
-        third_party_enabled: thirdPartyEnabled,
-        third_party_provider: thirdPartyProviderVal
-      };
-
       try {
-        const currentId = currentState.logisticsSettings?.id;
+        const existingRes = await client
+          .from('logistics_settings')
+          .select('id')
+          .order('id', { ascending: true })
+          .limit(1)
+          .maybeSingle();
+
+        const targetId = existingRes?.data?.id ?? currentState.logisticsSettings?.id;
         let savedRow = null;
 
-        if (currentId !== undefined && currentId !== null && String(currentId) !== '') {
+        if (targetId !== undefined && targetId !== null && String(targetId) !== '') {
           const { data, error } = await client
             .from('logistics_settings')
             .update(dbPayload)
-            .eq('id', currentId)
+            .eq('id', targetId)
             .select()
             .single();
           if (error) throw error;
@@ -19635,18 +20379,28 @@ function printLogisticsWaybill(orderId) {
         } else {
           const { data, error } = await client
             .from('logistics_settings')
-            .insert([{ id: 1, ...dbPayload }])
+            .insert([dbPayload])
             .select()
             .single();
           if (error) throw error;
           savedRow = data;
         }
 
-        currentState.logisticsSettings = {
-          ...(currentState.logisticsSettings || {}),
-          ...uiSnapshot,
-          ...(savedRow || {})
+        const mergedRow = {
+          ...(savedRow || dbPayload),
+          third_party_enabled: thirdPartyEnabled,
+          third_party_provider: thirdPartyProviderVal
         };
+
+        const normalized = typeof normalizeLogisticsSettingsRow === 'function'
+          ? normalizeLogisticsSettingsRow(mergedRow)
+          : { ...(currentState.logisticsSettings || {}), ...mergedRow };
+
+        currentState.logisticsSettings = normalized;
+        if (typeof window !== 'undefined') {
+          window.state = window.state || currentState;
+          window.state.logisticsSettings = normalized;
+        }
 
         showLogisticsNotice('تم حفظ إعدادات اللوجستية بنجاح', false);
         if (typeof renderActiveScreen === 'function') renderActiveScreen();
@@ -19655,8 +20409,7 @@ function printLogisticsWaybill(orderId) {
         showLogisticsNotice('حدث خطأ أثناء حفظ الإعدادات', true);
       }
     }
-
-    function getLogisticsStatusBadge(status) {
+        function getLogisticsStatusBadge(status) {
       const map = {
         pending: { label: 'بانتظار الإسناد', bg: 'rgba(148,163,184,0.18)', color: '#cbd5e1' },
         assigned: { label: 'مسند لمندوب', bg: 'rgba(212,175,55,0.2)', color: '#facc15' },
@@ -20261,53 +21014,66 @@ function renderLogisticsCouriersTab(couriers, shipments) {
         '</div>';
     }
 function renderLogisticsSettingsTab() {
-      const currentState = typeof state !== 'undefined' ? state : (window.state || {});
-      const s = currentState.logisticsSettings || {};
-      const fixedFeeVal = escapeLogisticsHtml(Number(s.fixed_shipping_fee ?? 0));
-      const thresholdVal = escapeLogisticsHtml(Number(s.free_shipping_threshold ?? 0));
-      const commRateVal = escapeLogisticsHtml(Number(s.default_commission_rate ?? 10));
+  const currentState = typeof getLogisticsState === 'function'
+    ? getLogisticsState()
+    : (typeof state !== 'undefined' ? state : (window.state || {}));
+  const rawSettings = currentState.logisticsSettings || {};
+  const s = typeof normalizeLogisticsSettingsRow === 'function'
+    ? normalizeLogisticsSettingsRow(rawSettings)
+    : rawSettings;
 
-      return '<form onsubmit="saveLogisticsSettings(event)" class="jarir-card awsa-log-settings-form" style="padding:22px;border-radius:18px;max-width:820px;">' +
-        '<h3 style="margin:0 0 16px;font-size:16px;font-weight:800;color:var(--log-gold);border-bottom:1px solid var(--log-border);padding-bottom:12px;">إعدادات سياسة الشحن وعمولات المناديب</h3>' +
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px;">' +
-          '<div><label class="awsa-log-label">نظام احتساب الشحن في المتجر</label>' +
-          '<select id="log-set-mode" class="awsa-log-control">' +
-            '<option value="free"' + (s.shipping_mode === 'free' ? ' selected' : '') + '>شحن مجاني لجميع الطلبات</option>' +
-            '<option value="fixed"' + (s.shipping_mode === 'fixed' ? ' selected' : '') + '>رسوم شحن ثابتة</option>' +
-            '<option value="free_above"' + (s.shipping_mode === 'free_above' ? ' selected' : '') + '>مجاني فوق مبلغ محدد</option>' +
-          '</select></div>' +
-          '<div><label class="awsa-log-label">رسوم الشحن الثابتة (ر.ي)</label>' +
-          '<input type="number" step="0.01" id="log-set-fixed-fee" value="' + fixedFeeVal + '" class="awsa-log-control" /></div>' +
-          '<div><label class="awsa-log-label">الحد الأدنى للشحن المجاني (ر.ي)</label>' +
-          '<input type="number" step="0.01" id="log-set-threshold" value="' + thresholdVal + '" class="awsa-log-control" /></div>' +
-        '</div>' +
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px;padding-top:14px;border-top:1px solid var(--log-border);">' +
-          '<div><label class="awsa-log-label">نوع العمولة الافتراضي للمندوب</label>' +
-          '<select id="log-set-comm-type" class="awsa-log-control">' +
-            '<option value="percentage"' + (s.default_commission_type === 'percentage' ? ' selected' : '') + '>نسبة مئوية من الطلب (%)</option>' +
-            '<option value="fixed"' + (s.default_commission_type === 'fixed' ? ' selected' : '') + '>مبلغ ثابت لكل شحنة (ر.ي)</option>' +
-          '</select></div>' +
-          '<div><label class="awsa-log-label">قيمة / نسبة العمولة الافتراضية</label>' +
-          '<input type="number" step="0.01" id="log-set-comm-rate" value="' + commRateVal + '" class="awsa-log-control" /></div>' +
-        '</div>' +
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:20px;padding-top:14px;border-top:1px solid var(--log-border);align-items:center;">' +
-          '<div style="display:flex;align-items:center;gap:10px;">' +
-            '<input type="checkbox" id="log-set-3pl-enabled"' + (s.third_party_enabled ? ' checked' : '') + ' style="width:18px;height:18px;accent-color:var(--log-gold);" />' +
-            '<label for="log-set-3pl-enabled" class="awsa-log-label" style="margin:0;cursor:pointer;">تفعيل الربط مع شركات الشحن الخارجية</label>' +
-          '</div>' +
-          '<div><label class="awsa-log-label">شركة الشحن المعتمدة</label>' +
-          '<select id="log-set-3pl-provider" class="awsa-log-control">' +
-            '<option value="none"' + (s.third_party_provider === 'none' ? ' selected' : '') + '>توصيل داخلي فقط (مناديب المتجر)</option>' +
-            '<option value="aramex"' + (s.third_party_provider === 'aramex' ? ' selected' : '') + '>أرامكس (Aramex)</option>' +
-            '<option value="smsa"' + (s.third_party_provider === 'smsa' ? ' selected' : '') + '>سمسا (SMSA)</option>' +
-            '<option value="dhl"' + (s.third_party_provider === 'dhl' ? ' selected' : '') + '>دي إتش إل (DHL)</option>' +
-          '</select></div>' +
-        '</div>' +
-        '<div style="display:flex;justify-content:flex-end;">' +
-          '<button type="submit" class="jarir-primary-btn" style="padding:11px 26px;border-radius:12px;font-size:13px;font-weight:800;cursor:pointer;">حفظ إعدادات اللوجستية</button>' +
-        '</div></form>';
-    }
-    
+  const shippingMode = s.delivery_fee_mode ?? s.shipping_mode ?? 'free';
+  const fixedFeeVal = escapeLogisticsHtml(Number(s.delivery_fee_amount ?? s.fixed_shipping_fee ?? 0));
+  const thresholdVal = escapeLogisticsHtml(Number(s.free_shipping_threshold ?? 0));
+  const commType = s.default_courier_commission_type ?? s.default_commission_type ?? 'percentage';
+  const commRateVal = escapeLogisticsHtml(Number(s.default_courier_commission_value ?? s.default_commission_rate ?? 10));
+  const providerRaw = String(s.default_provider || s.third_party_provider || 'none').toLowerCase();
+  const thirdPartyEnabled =
+    s.third_party_enabled !== undefined
+      ? Boolean(s.third_party_enabled)
+      : (providerRaw !== 'internal' && providerRaw !== 'none');
+  const thirdPartyProvider = thirdPartyEnabled && providerRaw !== 'internal' ? providerRaw : 'none';
+
+  return '<form onsubmit="saveLogisticsSettings(event)" class="jarir-card awsa-log-settings-form" style="padding:22px;border-radius:18px;max-width:820px;">' +
+    '<h3 style="margin:0 0 16px;font-size:16px;font-weight:800;color:var(--log-gold);border-bottom:1px solid var(--log-border);padding-bottom:12px;">إعدادات سياسة الشحن وعمولات المناديب</h3>' +
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px;">' +
+      '<div><label class="awsa-log-label">نظام احتساب الشحن في المتجر</label>' +
+      '<select id="log-set-mode" class="awsa-log-control">' +
+        '<option value="free"' + (shippingMode === 'free' ? ' selected' : '') + '>شحن مجاني لجميع الطلبات</option>' +
+        '<option value="fixed"' + (shippingMode === 'fixed' ? ' selected' : '') + '>رسوم شحن ثابتة</option>' +
+        '<option value="free_above"' + (shippingMode === 'free_above' ? ' selected' : '') + '>مجاني فوق مبلغ محدد</option>' +
+      '</select></div>' +
+      '<div><label class="awsa-log-label">رسوم الشحن الثابتة (ر.ي)</label>' +
+      '<input type="number" step="0.01" id="log-set-fixed-fee" value="' + fixedFeeVal + '" class="awsa-log-control" /></div>' +
+      '<div><label class="awsa-log-label">الحد الأدنى للشحن المجاني (ر.ي)</label>' +
+      '<input type="number" step="0.01" id="log-set-threshold" value="' + thresholdVal + '" class="awsa-log-control" /></div>' +
+    '</div>' +
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px;padding-top:14px;border-top:1px solid var(--log-border);">' +
+      '<div><label class="awsa-log-label">نوع العمولة الافتراضي للمندوب</label>' +
+      '<select id="log-set-comm-type" class="awsa-log-control">' +
+        '<option value="percentage"' + (commType === 'percentage' ? ' selected' : '') + '>نسبة مئوية من الطلب (%)</option>' +
+        '<option value="fixed"' + (commType === 'fixed' ? ' selected' : '') + '>مبلغ ثابت لكل شحنة (ر.ي)</option>' +
+      '</select></div>' +
+      '<div><label class="awsa-log-label">قيمة / نسبة العمولة الافتراضية</label>' +
+      '<input type="number" step="0.01" id="log-set-comm-rate" value="' + commRateVal + '" class="awsa-log-control" /></div>' +
+    '</div>' +
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:20px;padding-top:14px;border-top:1px solid var(--log-border);align-items:center;">' +
+      '<div style="display:flex;align-items:center;gap:10px;">' +
+        '<input type="checkbox" id="log-set-3pl-enabled"' + (thirdPartyEnabled ? ' checked' : '') + ' style="width:18px;height:18px;accent-color:var(--log-gold);" />' +
+        '<label for="log-set-3pl-enabled" class="awsa-log-label" style="margin:0;cursor:pointer;">تفعيل الربط مع شركات الشحن الخارجية</label>' +
+      '</div>' +
+      '<div><label class="awsa-log-label">شركة الشحن المعتمدة</label>' +
+      '<select id="log-set-3pl-provider" class="awsa-log-control">' +
+        '<option value="none"' + (thirdPartyProvider === 'none' ? ' selected' : '') + '>توصيل داخلي فقط (مناديب المتجر)</option>' +
+        '<option value="aramex"' + (thirdPartyProvider === 'aramex' ? ' selected' : '') + '>أرامكس (Aramex)</option>' +
+        '<option value="smsa"' + (thirdPartyProvider === 'smsa' ? ' selected' : '') + '>سمسا (SMSA)</option>' +
+        '<option value="dhl"' + (thirdPartyProvider === 'dhl' ? ' selected' : '') + '>دي إتش إل (DHL)</option>' +
+      '</select></div>' +
+    '</div>' +
+    '<div style="display:flex;justify-content:flex-end;">' +
+      '<button type="submit" class="jarir-primary-btn" style="padding:11px 26px;border-radius:12px;font-size:13px;font-weight:800;cursor:pointer;">حفظ إعدادات اللوجستية</button>' +
+    '</div></form>';
+}
     async function loadCourierPayoutOrders() {
       const currentState = typeof state !== 'undefined' ? state : (window.state || {});
       const client = typeof getLogisticsSupabaseClient === 'function'
