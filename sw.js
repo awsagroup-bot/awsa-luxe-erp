@@ -1,10 +1,10 @@
-const CACHE_NAME = 'awsa-luxe-erp-v3';
+const CACHE_NAME = 'awsa-luxe-erp-v4';
 const STATIC_ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './icons/icon-192.png?v=2',
-  './icons/icon-512.png?v=2'
+  './icons/icon-192.png?v=3',
+  './icons/icon-512.png?v=3'
 ];
 
 self.addEventListener('install', (event) => {
@@ -39,7 +39,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: 'no-store' })
       .then((networkResponse) => {
         if (networkResponse && networkResponse.status === 200) {
           const responseClone = networkResponse.clone();
