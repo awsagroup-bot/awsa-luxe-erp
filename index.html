@@ -2413,6 +2413,7 @@ const MODULES_LIST = [
       { id: 'inventory', labelAr: 'المنتجات والمخزون', labelEn: 'Inventory', icon: '💄', descAr: 'الأقسام وإضافة وحذف المنتجات والكميات', descEn: 'Categories, SKUs, shades & stock' },
       { id: 'store_design', labelAr: 'تصميم واجهة المتجر', labelEn: 'Store Design', icon: '🎨', descAr: 'البنرات والفيديو والشعار والعملات وأسعار الصرف', descEn: 'Banners, videos, logo & currencies' },
       { id: 'fulfillment', labelAr: 'تجهيز الطلبات', labelEn: 'Fulfillment', icon: '📦', descAr: 'استقبال وتجهيز وإلغاء طلبات المتجر الإلكتروني', descEn: 'Online store orders, cancel & dispatch' },
+      { id: 'payments', labelAr: 'الدفع والتحقق', labelEn: 'Payments & Receipts', icon: '💳', descAr: 'إدارة حسابات المحافظ والبنوك ومراجعة إيصالات العملاء', descEn: 'Manage wallets, bank accounts & verify receipts' },
       { id: 'logistics', labelAr: 'اللوجستية والتوصيل', labelEn: 'Logistics & Delivery', icon: '🚚', descAr: 'إدارة الشحنات وإسناد المناديب والعمولات وبوالص التوصيل', descEn: 'Shipments, courier assignment, commissions & waybills' },
       { id: 'customer_support', labelAr: 'خدمة العملاء', labelEn: 'Customer Support', icon: '💬', descAr: 'محادثات العملاء الفورية والرد المباشر على الرسائل', descEn: 'Live customer chats & instant support replies' },
       { id: 'reviews', labelAr: 'التقييمات', labelEn: 'Reviews', icon: '⭐', descAr: 'مراجعة تقييمات العملاء ونشرها أو الرد عليها وإدارتها', descEn: 'Moderate, publish, reply & manage customer reviews' },
@@ -8183,6 +8184,48 @@ function renderFulfillmentModule(isAr) {
         return match ? String(match[1] || '').trim() : '';
       };
 
+      const renderPaymentVerificationBadge = (ord) => {
+        const method = String(ord?.paymentMethod || ord?.payment_method || 'cash').trim().toLowerCase();
+        const channelCode = String(ord?.paymentChannelCode || ord?.payment_channel_code || '').trim();
+        const refCode = String(ord?.paymentReference || ord?.payment_reference || '').trim();
+        const receiptUrl = String(ord?.paymentReceiptUrl || ord?.payment_receipt_url || '').trim();
+        const rawVer = String(ord?.paymentVerificationStatus || ord?.payment_verification_status || '').trim().toLowerCase();
+
+        const verStatus = rawVer || (method === 'cash' ? 'not_required' : 'pending_review');
+        if (verStatus === 'not_required' && !channelCode && !refCode && !receiptUrl) return '';
+
+        const metaMap = {
+          pending_review: {
+            label: isAr ? 'بانتظار مراجعة الإيصال' : 'Pending Receipt',
+            cls: 'bg-amber-500/15 text-amber-300 border border-amber-500/35',
+            icon: '⏳',
+          },
+          verified: {
+            label: isAr ? 'دفع معتمد' : 'Payment Verified',
+            cls: 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35',
+            icon: '💳',
+          },
+          rejected: {
+            label: isAr ? 'إيصال مرفوض' : 'Receipt Rejected',
+            cls: 'bg-rose-500/15 text-rose-300 border border-rose-500/35',
+            icon: '❌',
+          },
+          not_required: {
+            label: isAr ? 'تحقق تلقائي' : 'No Receipt Req.',
+            cls: 'bg-white/5 text-muted border border-white/10',
+            icon: 'ℹ️',
+          },
+        };
+        const m = metaMap[verStatus] || metaMap.pending_review;
+        const extra = [channelCode, refCode ? `#${refCode}` : ''].filter(Boolean).join(' • ');
+
+        return `
+          <span class="px-2 py-0.5 rounded-lg text-[10px] font-black ${m.cls}">
+            ${m.icon} ${m.label}${extra ? ` (${extra})` : ''}
+          </span>
+        `;
+      };
+
       const activeTab = ['pos', 'completed', 'store'].includes(state.fulfillmentTabMode)
         ? state.fulfillmentTabMode
         : (state.showPosInvoicesInFulfillment ? 'pos' : 'store');
@@ -8205,6 +8248,8 @@ function renderFulfillmentModule(isAr) {
               o.phone,
               o.customerPhone,
               o.paymentMethod,
+              o.payment_channel_code,
+              o.payment_reference,
               o.marketerName,
               o.marketer_name
             ].map((x) => String(x || '').toLowerCase()).join(' ');
@@ -8309,6 +8354,8 @@ function renderFulfillmentModule(isAr) {
                 : (Number(ord.totalYer) > 0 ? Number(ord.totalYer) : itemsSum);
               const itemsPreview = itemsArr.slice(0, 3).map((it) => `${it.nameAr || it.product_name} (${it.shadeAr || it.shade_name || 'قياسي'}) ×${it.qty || it.quantity || 1}`).join('، ');
               const displayOrderCode = ord.orderNumber || ord.order_number || ord.id;
+              const receiptUrl = String(ord.paymentReceiptUrl || ord.payment_receipt_url || '').trim();
+              const paymentRef = String(ord.paymentReference || ord.payment_reference || '').trim();
               const assignedMarketer = String(
                 ord.marketerName ||
                 ord.marketer_name ||
@@ -8347,6 +8394,7 @@ function renderFulfillmentModule(isAr) {
                         <span class="px-2 py-0.5 rounded-lg text-[10px] font-black bg-white/5 text-muted">
                           ${ord.source || 'storefront'} • ${ord.paymentMethod || 'cash'}
                         </span>
+                        ${renderPaymentVerificationBadge(ord)}
                         ${canAssignMarketer && isAssigned ? `
                           <span class="px-2 py-0.5 rounded-lg text-[10px] font-black bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                             ✓ ${isAr ? `تم الإسناد${assignedMarketer ? `: ${assignedMarketer}` : ''}` : `Assigned${assignedMarketer ? `: ${assignedMarketer}` : ''}`}
@@ -8357,11 +8405,17 @@ function renderFulfillmentModule(isAr) {
                       </div>
                       <div class="font-black text-sm sm:text-base truncate">${ord.customerName || ord.customer_name || ''} <span class="text-xs font-mono text-muted">(${ord.phone || ord.customerPhone || '—'})</span></div>
                       <div class="text-xs text-muted truncate">📍 ${ord.address || '—'} • ${itemsCount} ${isAr ? 'قطع' : 'items'}</div>
+                      ${paymentRef ? `<div class="text-[11px] text-amber-300 font-bold truncate">🧾 ${isAr ? 'مرجع التحويل:' : 'Ref:'} ${paymentRef}</div>` : ''}
                       ${itemsPreview ? `<div class="text-[11px] jarir-accent-text font-bold truncate">🛍️ ${itemsPreview}</div>` : ''}
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-2 w-full sm:w-auto sm:shrink-0 pt-1 sm:pt-0 border-t border-white/5 sm:border-0">
+                  <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:shrink-0 pt-1 sm:pt-0 border-t border-white/5 sm:border-0">
+                    ${receiptUrl ? `
+                      <a href="${receiptUrl}" target="_blank" rel="noopener" onclick="event.stopPropagation()" class="flex-1 sm:flex-initial px-3.5 py-2 rounded-xl bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-black text-center">
+                        🖼️ ${isAr ? 'عرض الإيصال' : 'Receipt'}
+                      </a>
+                    ` : ''}
                     <button type="button" onclick="openFullscreenOrderDetails('${ord.id}')" class="flex-1 sm:flex-initial px-3.5 py-2 rounded-xl jarir-card hover:border-[#D4AF37] text-xs font-black text-center">
                       ${isAr ? 'تفاصيل وتجهيز' : 'Details'}
                     </button>
@@ -8462,7 +8516,328 @@ function renderFulfillmentModule(isAr) {
       return active.id.startsWith('awsa-review-reply-input-');
     }
 
-    function renderActiveScreen() {
+function isPaymentsScreenActive() {
+      const tab = state?.bottomTab;
+      const subMod = state?.activeSubModule;
+      return tab === 'payments' || (tab === 'modules' && subMod === 'payments');
+    }
+
+    function getAwsaSupabaseClient() {
+      const candidates = [
+        window.awsaSupabase,
+        window.supabaseClient,
+        window.sbClient,
+        window.supabase,
+        typeof supabaseClient !== 'undefined' ? supabaseClient : null,
+        typeof sb !== 'undefined' ? sb : null,
+      ];
+      for (const c of candidates) {
+        if (c && typeof c.from === 'function') return c;
+      }
+      return null;
+    }
+
+    window.__awsaPaymentsState = window.__awsaPaymentsState || {
+      tab: 'receipts', // 'receipts' | 'channels'
+      channels: [],
+      pendingOrders: [],
+      editingChannelId: null,
+      loading: false,
+    };
+
+    function renderPaymentsModuleHtml(isAr = true) {
+      const st = window.__awsaPaymentsState;
+      const isReceipts = st.tab === 'receipts';
+      return `
+        <div class="space-y-6 text-[15px]" dir="${isAr ? 'rtl' : 'ltr'}">
+          <div class="flex flex-wrap items-center justify-between gap-4 bg-gradient-to-l from-[#1c1914] to-[#121214] border-2 border-[#D4AF37]/40 rounded-3xl p-5 shadow-lg">
+            <div class="space-y-1">
+              <h2 class="text-xl md:text-2xl font-black text-[#F5E6B3]">${isAr ? 'الدفع والتحقق من الإيصالات' : 'Payments & Receipt Verification'}</h2>
+              <p class="text-sm text-white/75">${isAr ? 'إدارة حسابات المحافظ والبنوك ومراجعة إيصالات تحويل العملاء' : 'Manage wallets, bank accounts & verify customer transfer receipts'}</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-3">
+              <button type="button" onclick="switchAwsaPaymentsTab('receipts')" class="px-5 py-3 rounded-2xl text-sm md:text-base font-black border-2 transition ${isReceipts ? 'bg-amber-500/25 border-amber-400 text-amber-200 shadow-md shadow-amber-500/15' : 'bg-amber-950/30 border-amber-500/30 text-amber-300/80 hover:border-amber-400'}">
+                ${isAr ? 'مراجعة الإيصالات' : 'Pending Receipts'} (<span id="awsa-pending-receipts-count">${st.pendingOrders.length}</span>)
+              </button>
+              <button type="button" onclick="switchAwsaPaymentsTab('channels')" class="px-5 py-3 rounded-2xl text-sm md:text-base font-black border-2 transition ${!isReceipts ? 'bg-sky-500/25 border-sky-400 text-sky-200 shadow-md shadow-sky-500/15' : 'bg-sky-950/30 border-sky-500/30 text-sky-300/80 hover:border-sky-400'}">
+                ${isAr ? 'قنوات الدفع' : 'Payment Channels'}
+              </button>
+              <button type="button" onclick="window.loadAwsaPaymentsModuleData()" class="px-4 py-3 rounded-2xl text-sm md:text-base font-black border-2 bg-emerald-500/20 border-emerald-400/70 text-emerald-200 hover:bg-emerald-500/30 transition">
+                ${isAr ? 'تحديث' : 'Refresh'}
+              </button>
+            </div>
+          </div>
+          <div id="awsa-payments-body" class="space-y-5">
+            <div class="p-8 text-center text-base opacity-80">${isAr ? 'جاري التحميل...' : 'Loading...'}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function switchAwsaPaymentsTab(tab) {
+      window.__awsaPaymentsState.tab = tab;
+      const container = document.getElementById('awsa-payments-module-container');
+      if (container) {
+        container.innerHTML = renderPaymentsModuleHtml(state.lang === 'ar');
+      }
+      window.loadAwsaPaymentsModuleData();
+    }
+
+    function togglePaymentChannelFieldsByType() {
+      const typeEl = document.getElementById('pay-ch-type');
+      if (!typeEl) return;
+      const t = typeEl.value;
+      const phoneBox = document.getElementById('pay-ch-phone-wrap');
+      const accBox = document.getElementById('pay-ch-account-wrap');
+      const walletBox = document.getElementById('pay-ch-wallet-wrap');
+      if (phoneBox) phoneBox.classList.toggle('hidden', t === 'deposit');
+      if (accBox) accBox.classList.toggle('hidden', t === 'transfer');
+      if (walletBox) walletBox.classList.toggle('hidden', t !== 'wallet');
+    }
+
+    function renderPaymentsBody() {
+      const st = window.__awsaPaymentsState;
+      const isAr = state.lang === 'ar';
+      const body = document.getElementById('awsa-payments-body');
+      const countEl = document.getElementById('awsa-pending-receipts-count');
+      if (countEl) countEl.textContent = String(st.pendingOrders.length);
+      if (!body) return;
+
+      const client = getAwsaSupabaseClient();
+      if (!client) {
+        body.innerHTML = `
+          <div class="p-6 rounded-3xl border-2 border-amber-400/50 bg-amber-500/15 text-base">
+            ${isAr
+              ? 'لم يتم العثور على عميل Supabase. أضف <code>window.awsaSupabase = supabase;</code> في نهاية ملف <code>js/config/supabase.js</code> ثم أعد التحميل.'
+              : 'Supabase client not found. Add <code>window.awsaSupabase = supabase;</code> at the end of <code>js/config/supabase.js</code> and reload.'}
+          </div>
+        `;
+        return;
+      }
+
+      if (st.tab === 'receipts') {
+        if (!st.pendingOrders.length) {
+          body.innerHTML = `
+            <div class="p-10 rounded-3xl border-2 border-amber-500/25 bg-amber-950/15 text-center text-base text-amber-100/85">
+              ${isAr ? 'لا توجد إيصالات بانتظار المراجعة حالياً.' : 'No receipts pending review right now.'}
+            </div>
+          `;
+          return;
+        }
+
+        body.innerHTML = `
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+            ${st.pendingOrders.map((ord) => {
+              const refNum = ord.order_number || ord.id;
+              const amt = Number(ord.total_amount || 0).toLocaleString();
+              return `
+                <div class="rounded-3xl border-2 border-amber-400/35 bg-amber-950/20 p-5 space-y-4">
+                  <div class="flex items-center justify-between gap-3">
+                    <div>
+                      <div class="font-black text-base text-white">#${refNum} — ${ord.customer_name || (isAr ? 'عميل' : 'Customer')}</div>
+                      <div class="text-sm text-white/75">${ord.customer_phone || ''} • ${ord.payment_channel_code || ord.payment_method || ''}</div>
+                    </div>
+                    <div class="text-base font-black text-[#D4AF37]">${amt} ${isAr ? 'ر.ي' : 'YER'}</div>
+                  </div>
+                  ${ord.payment_reference ? `<div class="text-sm bg-black/30 border border-white/10 rounded-xl px-3.5 py-2">${isAr ? 'رقم المرجع/العملية:' : 'Reference:'} <span class="font-bold text-amber-200">${ord.payment_reference}</span></div>` : ''}
+                  ${ord.payment_receipt_url
+                    ? `<a href="${ord.payment_receipt_url}" target="_blank" rel="noopener" class="block overflow-hidden rounded-2xl border-2 border-white/15">
+                         <img src="${ord.payment_receipt_url}" alt="Receipt" class="w-full max-h-72 object-contain bg-black/40" />
+                       </a>`
+                    : `<div class="text-sm text-amber-300 bg-amber-500/10 border border-amber-400/30 rounded-xl p-3">${isAr ? 'لم يتم إرفاق صورة إيصال.' : 'No receipt image attached.'}</div>`
+                  }
+                  <div class="flex items-center gap-3 pt-1">
+                    <button type="button" onclick="reviewPaymentReceipt('${ord.id}', 'verified')" class="flex-1 py-3 rounded-2xl text-sm font-black bg-emerald-600 hover:bg-emerald-500 text-white transition">
+                      ${isAr ? 'اعتماد التحويل (قيد التجهيز)' : 'Approve (Preparing)'}
+                    </button>
+                    <button type="button" onclick="reviewPaymentReceipt('${ord.id}', 'rejected')" class="flex-1 py-3 rounded-2xl text-sm font-black bg-rose-600 hover:bg-rose-500 text-white transition">
+                      ${isAr ? 'رفض الإيصال' : 'Reject Receipt'}
+                    </button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `;
+        return;
+      }
+
+      const editing = st.channels.find((c) => c.id === st.editingChannelId) || null;
+      const activeType = editing?.channel_type || 'wallet';
+      const inputCls = 'w-full px-4 py-3 rounded-2xl bg-[#0c0d10] border-2 border-white/15 focus:border-sky-400 outline-none text-sm md:text-base text-white placeholder:text-white/45';
+
+      body.innerHTML = `
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <form onsubmit="savePaymentChannelForm(event)" class="lg:col-span-5 rounded-3xl border-2 border-sky-400/35 bg-sky-950/20 p-5 space-y-3.5">
+            <div class="font-black text-lg text-sky-200 border-b border-sky-400/20 pb-2.5">${editing ? (isAr ? 'تعديل قناة دفع' : 'Edit Channel') : (isAr ? 'إضافة قناة دفع جديدة' : 'Add Payment Channel')}</div>
+            <input type="hidden" id="pay-ch-id" value="${editing?.id || ''}" />
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input id="pay-ch-name-ar" required placeholder="${isAr ? 'الاسم (عربي) مثل: كريمي إم فلوس' : 'Name (AR)'}" value="${editing?.name_ar || ''}" class="${inputCls}" />
+              <input id="pay-ch-name-en" placeholder="${isAr ? 'الاسم (إنجليزي) مثل: M-Floos' : 'Name (EN)'}" value="${editing?.name_en || ''}" class="${inputCls}" />
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input id="pay-ch-code" required placeholder="${isAr ? 'الرمز (mfloos, onecash, kuraimi)' : 'Code'}" value="${editing?.code || ''}" class="${inputCls}" />
+              <select id="pay-ch-type" onchange="togglePaymentChannelFieldsByType()" class="${inputCls}">
+                <option value="wallet" ${activeType === 'wallet' ? 'selected' : ''}>${isAr ? 'محفظة إلكترونية (wallet)' : 'Wallet'}</option>
+                <option value="deposit" ${activeType === 'deposit' ? 'selected' : ''}>${isAr ? 'إيداع بنكي (deposit)' : 'Bank Deposit'}</option>
+                <option value="transfer" ${activeType === 'transfer' ? 'selected' : ''}>${isAr ? 'تحويل / حوالة (transfer)' : 'Transfer'}</option>
+              </select>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input id="pay-ch-rec-ar" required placeholder="${isAr ? 'اسم المستلم بالعربية' : 'Recipient (AR)'}" value="${editing?.recipient_name_ar || ''}" class="${inputCls}" />
+              <input id="pay-ch-rec-en" placeholder="${isAr ? 'اسم المستلم بالإنجليزية' : 'Recipient (EN)'}" value="${editing?.recipient_name_en || ''}" class="${inputCls}" />
+            </div>
+            <div id="pay-ch-phone-wrap" class="${activeType === 'deposit' ? 'hidden' : ''}">
+              <input id="pay-ch-phone" placeholder="${isAr ? 'رقم الجوال' : 'Phone Number'}" value="${editing?.phone_number || ''}" class="${inputCls}" />
+            </div>
+            <div id="pay-ch-account-wrap" class="${activeType === 'transfer' ? 'hidden' : ''}">
+              <input id="pay-ch-account" placeholder="${isAr ? 'رقم الحساب' : 'Account Number'}" value="${editing?.account_number || ''}" class="${inputCls}" />
+            </div>
+            <div id="pay-ch-wallet-wrap" class="${activeType !== 'wallet' ? 'hidden' : ''}">
+              <input id="pay-ch-wallet" placeholder="${isAr ? 'رقم المحفظة' : 'Wallet Number'}" value="${editing?.wallet_number || ''}" class="${inputCls}" />
+            </div>
+            <div>
+              <label class="block text-xs md:text-sm font-bold text-white/75 mb-1">${isAr ? 'ترتيب العرض' : 'Sort Order'}</label>
+              <input id="pay-ch-sort" type="number" placeholder="${isAr ? 'مثال: 1' : 'e.g. 1'}" value="${editing?.sort_order ?? 0}" class="${inputCls}" />
+            </div>
+            <label class="flex items-center gap-2.5 text-sm md:text-base font-bold pt-1">
+              <input id="pay-ch-active" type="checkbox" class="w-5 h-5 accent-sky-400" ${editing ? (editing.is_active ? 'checked' : '') : 'checked'} />
+              ${isAr ? 'مفعّل في المتجر' : 'Active in store'}
+            </label>
+            <div class="flex gap-3 pt-1">
+              <button type="submit" class="flex-1 py-3 rounded-2xl text-sm md:text-base font-black awsa-gold-btn">${isAr ? 'حفظ القناة' : 'Save Channel'}</button>
+              ${editing ? `<button type="button" onclick="cancelEditPaymentChannel()" class="px-4 py-3 rounded-2xl text-sm font-black border border-white/20 awsa-soft">${isAr ? 'إلغاء' : 'Cancel'}</button>` : ''}
+            </div>
+          </form>
+
+          <div class="lg:col-span-7 space-y-3.5">
+            ${st.channels.length ? st.channels.map((ch) => `
+              <div class="rounded-3xl border-2 border-indigo-400/25 bg-indigo-950/15 p-5 flex flex-wrap items-center justify-between gap-4">
+                <div class="space-y-1.5">
+                  <div class="font-black text-base text-white">${ch.name_ar} <span class="text-xs px-2 py-0.5 rounded-lg bg-white/10 text-indigo-200">${ch.code} • ${ch.channel_type}</span></div>
+                  <div class="text-sm text-white/85">${ch.recipient_name_ar}${ch.recipient_name_en ? ' / ' + ch.recipient_name_en : ''}</div>
+                  <div class="text-sm text-amber-200/90">
+                    ${ch.phone_number ? (isAr ? 'جوال: ' : 'Phone: ') + ch.phone_number + ' • ' : ''}
+                    ${ch.account_number ? (isAr ? 'حساب: ' : 'Acc: ') + ch.account_number + ' • ' : ''}
+                    ${ch.wallet_number ? (isAr ? 'محفظة: ' : 'Wallet: ') + ch.wallet_number : ''}
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button type="button" onclick="togglePaymentChannelActive('${ch.id}', ${!ch.is_active})" class="px-3.5 py-2 rounded-xl text-xs md:text-sm font-black border ${ch.is_active ? 'bg-emerald-600/25 text-emerald-200 border-emerald-400/50' : 'bg-white/10 text-white/70 border-white/15'}">
+                    ${ch.is_active ? (isAr ? 'مفعّل' : 'Active') : (isAr ? 'متوقف' : 'Disabled')}
+                  </button>
+                  <button type="button" onclick="startEditPaymentChannel('${ch.id}')" class="px-3.5 py-2 rounded-xl text-xs md:text-sm font-black border border-sky-400/40 bg-sky-500/20 text-sky-200">${isAr ? 'تعديل' : 'Edit'}</button>
+                  <button type="button" onclick="deletePaymentChannel('${ch.id}')" class="px-3.5 py-2 rounded-xl text-xs md:text-sm font-black border border-rose-400/40 bg-rose-600/25 text-rose-200">${isAr ? 'حذف' : 'Delete'}</button>
+                </div>
+              </div>
+            `).join('') : `<div class="p-8 rounded-3xl border-2 border-white/15 bg-white/5 text-center text-base opacity-80">${isAr ? 'لا توجد قنوات دفع مضافة بعد.' : 'No payment channels yet.'}</div>`}
+          </div>
+        </div>
+      `;
+    }
+
+    window.loadAwsaPaymentsModuleData = async function loadAwsaPaymentsModuleData() {
+      const client = getAwsaSupabaseClient();
+      if (!client) {
+        renderPaymentsBody();
+        return;
+      }
+      const st = window.__awsaPaymentsState;
+      st.loading = true;
+      const [chRes, ordRes] = await Promise.all([
+        client.from('store_payment_channels').select('*').order('sort_order', { ascending: true }),
+        client
+          .from('orders')
+          .select('id, order_number, customer_name, customer_phone, total_amount, payment_method, payment_channel_code, payment_reference, payment_receipt_url, payment_verification_status, status, created_at')
+          .eq('payment_verification_status', 'pending_review')
+          .order('created_at', { ascending: false }),
+      ]);
+      st.channels = chRes.data || [];
+      st.pendingOrders = ordRes.data || [];
+      st.loading = false;
+      renderPaymentsBody();
+    };
+
+    async function savePaymentChannelForm(e) {
+      e.preventDefault();
+      const client = getAwsaSupabaseClient();
+      if (!client) return;
+      const st = window.__awsaPaymentsState;
+      const id = document.getElementById('pay-ch-id')?.value || '';
+      const payload = {
+        name_ar: document.getElementById('pay-ch-name-ar')?.value.trim(),
+        name_en: document.getElementById('pay-ch-name-en')?.value.trim() || null,
+        code: document.getElementById('pay-ch-code')?.value.trim(),
+        channel_type: document.getElementById('pay-ch-type')?.value || 'wallet',
+        recipient_name_ar: document.getElementById('pay-ch-rec-ar')?.value.trim(),
+        recipient_name_en: document.getElementById('pay-ch-rec-en')?.value.trim() || null,
+        phone_number: document.getElementById('pay-ch-phone')?.value.trim() || null,
+        account_number: document.getElementById('pay-ch-account')?.value.trim() || null,
+        wallet_number: document.getElementById('pay-ch-wallet')?.value.trim() || null,
+        sort_order: Number(document.getElementById('pay-ch-sort')?.value || 0),
+        is_active: Boolean(document.getElementById('pay-ch-active')?.checked),
+        updated_at: new Date().toISOString(),
+      };
+      const res = id
+        ? await client.from('store_payment_channels').update(payload).eq('id', id)
+        : await client.from('store_payment_channels').insert(payload);
+      if (res.error) {
+        if (typeof showToast === 'function') showToast(res.error.message);
+        return;
+      }
+      st.editingChannelId = null;
+      if (typeof showToast === 'function') showToast('تم حفظ قناة الدفع');
+      window.loadAwsaPaymentsModuleData();
+    }
+
+    function startEditPaymentChannel(id) {
+      window.__awsaPaymentsState.editingChannelId = id;
+      renderPaymentsBody();
+    }
+
+    function cancelEditPaymentChannel() {
+      window.__awsaPaymentsState.editingChannelId = null;
+      renderPaymentsBody();
+    }
+
+    async function togglePaymentChannelActive(id, nextActive) {
+      const client = getAwsaSupabaseClient();
+      if (!client) return;
+      await client.from('store_payment_channels').update({ is_active: nextActive, updated_at: new Date().toISOString() }).eq('id', id);
+      window.loadAwsaPaymentsModuleData();
+    }
+
+    async function deletePaymentChannel(id) {
+      const client = getAwsaSupabaseClient();
+      if (!client) return;
+      await client.from('store_payment_channels').delete().eq('id', id);
+      if (window.__awsaPaymentsState.editingChannelId === id) window.__awsaPaymentsState.editingChannelId = null;
+      window.loadAwsaPaymentsModuleData();
+    }
+
+    async function reviewPaymentReceipt(orderId, decision) {
+      const client = getAwsaSupabaseClient();
+      if (!client) return;
+      const reviewer = state?.currentUser?.name || state?.currentUser?.email || 'staff';
+      const patch = {
+        payment_verification_status: decision,
+        payment_verified_by: reviewer,
+        payment_verified_at: new Date().toISOString(),
+      };
+      if (decision === 'verified') {
+        patch.status = 'preparing';
+      }
+      const { error } = await client.from('orders').update(patch).eq('id', orderId);
+      if (error) {
+        if (typeof showToast === 'function') showToast(error.message);
+        return;
+      }
+      if (typeof showToast === 'function') {
+        showToast(decision === 'verified' ? 'تم اعتماد التحويل ونقل الطلب إلى قيد التجهيز' : 'تم رفض الإيصال');
+      }
+      window.loadAwsaPaymentsModuleData();
+    }
+        function renderActiveScreen() {
       const container = document.getElementById('workspace-content');
       if (!container || !state.currentUser) return;
       const isAr = state.lang === 'ar';
@@ -8479,6 +8854,16 @@ function renderFulfillmentModule(isAr) {
             window.loadAwsaProductReviews(hasExistingItems);
           }
         }, 0);
+      } else if (isPaymentsScreenActive()) {
+        const existingPayBox = document.getElementById('awsa-payments-module-container');
+        if (!existingPayBox) {
+          container.innerHTML = `<div id="awsa-payments-module-container">${typeof renderPaymentsModuleHtml === 'function' ? renderPaymentsModuleHtml(isAr) : ''}</div>`;
+        }
+        setTimeout(() => {
+          if (typeof window.loadAwsaPaymentsModuleData === 'function') {
+            window.loadAwsaPaymentsModuleData();
+          }
+        }, 0);
       } else if (state.bottomTab === 'home' && isGM) {
         container.innerHTML = renderHomeScreen(isAr);
       } else if (state.bottomTab === 'modules' || (state.bottomTab === 'home' && !isGM)) {
@@ -8487,8 +8872,7 @@ function renderFulfillmentModule(isAr) {
         container.innerHTML = renderProfileScreen(isAr);
       }
     }
-
-    // =========================================================
+        // =========================================================
     // إدارة تقييمات المنتجات
     // =========================================================
     window.__awsaReviewsState = window.__awsaReviewsState || {
@@ -12001,7 +12385,7 @@ function renderFullscreenCustomerCheckout(invData) {
       document.body.removeChild(link);
     }
 
-    function openFullscreenOrderDetails(orderId) {
+function openFullscreenOrderDetails(orderId) {
       const ord = state.orders.find((o) => o.id === orderId);
       if (!ord) return;
       state.activeOrderModalId = orderId;
@@ -12026,6 +12410,39 @@ function renderFullscreenCustomerCheckout(invData) {
       const flowStatuses = ['pending', 'packing', 'ready', 'shipped', 'delivered'];
       const canCancel = !isPosOrder && !['delivered', 'cancelled', 'returned'].includes(effectiveStatus) && !isReturnOrd;
       const canUpdateStatus = !isPosOrder && !['cancelled', 'returned'].includes(effectiveStatus) && !isReturnOrd;
+
+      const paymentMethod = String(ord.paymentMethod || ord.payment_method || 'cash').trim();
+      const channelCode = String(ord.paymentChannelCode || ord.payment_channel_code || '').trim();
+      const paymentRef = String(ord.paymentReference || ord.payment_reference || '').trim();
+      const receiptUrl = String(ord.paymentReceiptUrl || ord.payment_receipt_url || '').trim();
+      const verifiedBy = String(ord.paymentVerifiedBy || ord.payment_verified_by || '').trim();
+      const rawVer = String(ord.paymentVerificationStatus || ord.payment_verification_status || '').trim().toLowerCase();
+      const verStatus = rawVer || (paymentMethod.toLowerCase() === 'cash' ? 'not_required' : 'pending_review');
+
+      const verMetaMap = {
+        pending_review: {
+          label: isAr ? 'بانتظار مراجعة الإيصال' : 'Pending Receipt Review',
+          cls: 'bg-amber-500/15 text-amber-300 border border-amber-500/35',
+          icon: '⏳',
+        },
+        verified: {
+          label: isAr ? 'دفع معتمد' : 'Payment Verified',
+          cls: 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35',
+          icon: '✅',
+        },
+        rejected: {
+          label: isAr ? 'إيصال مرفوض' : 'Receipt Rejected',
+          cls: 'bg-rose-500/15 text-rose-300 border border-rose-500/35',
+          icon: '❌',
+        },
+        not_required: {
+          label: isAr ? 'لا يتطلب إيصالاً' : 'No Receipt Required',
+          cls: 'bg-white/5 text-muted border border-white/10',
+          icon: 'ℹ️',
+        },
+      };
+      const verMeta = verMetaMap[verStatus] || verMetaMap.pending_review;
+      const hasPaymentDetails = Boolean(channelCode || paymentRef || receiptUrl || rawVer || paymentMethod.toLowerCase() !== 'cash');
 
       document.getElementById('fulfillment-fullscreen-content').innerHTML = `
         <div class="space-y-6">
@@ -12058,17 +12475,62 @@ function renderFullscreenCustomerCheckout(invData) {
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div class="p-3 rounded-2xl jarir-subtle">
                 <span class="text-muted block font-bold">${isAr ? 'العميل' : 'Customer'}</span>
-                <span class="font-black text-sm">${ord.customerName || '—'}</span>
+                <span class="font-black text-sm">${ord.customerName || ord.customer_name || '—'}</span>
               </div>
               <div class="p-3 rounded-2xl jarir-subtle">
                 <span class="text-muted block font-bold">${isAr ? 'رقم الجوال' : 'Phone'}</span>
-                <span class="font-mono font-black text-sm">${ord.phone || '—'}</span>
+                <span class="font-mono font-black text-sm">${ord.phone || ord.customerPhone || '—'}</span>
               </div>
               <div class="p-3 rounded-2xl jarir-subtle">
                 <span class="text-muted block font-bold">${isAr ? 'العنوان' : 'Address'}</span>
                 <span class="font-black text-sm">${ord.address || '—'}</span>
               </div>
             </div>
+
+            ${hasPaymentDetails ? `
+              <div class="p-4 rounded-2xl jarir-subtle border border-[#D4AF37]/25 space-y-3 text-xs">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-black text-sm text-[#F5E6B3]">💳 ${isAr ? 'بيانات الدفع والتحقق' : 'Payment & Verification'}</span>
+                  <span class="px-2.5 py-1 rounded-xl text-[11px] font-black ${verMeta.cls}">${verMeta.icon} ${verMeta.label}</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div class="p-2.5 rounded-xl bg-black/25">
+                    <span class="text-muted block font-bold">${isAr ? 'طريقة / قناة الدفع' : 'Channel'}</span>
+                    <span class="font-black">${channelCode || paymentMethod || '—'}</span>
+                  </div>
+                  <div class="p-2.5 rounded-xl bg-black/25">
+                    <span class="text-muted block font-bold">${isAr ? 'الرقم المرجعي' : 'Reference'}</span>
+                    <span class="font-mono font-black text-amber-200">${paymentRef || '—'}</span>
+                  </div>
+                  <div class="p-2.5 rounded-xl bg-black/25">
+                    <span class="text-muted block font-bold">${isAr ? 'تم التحقق بواسطة' : 'Verified By'}</span>
+                    <span class="font-black">${verifiedBy || '—'}</span>
+                  </div>
+                </div>
+                ${receiptUrl ? `
+                  <div class="space-y-2">
+                    <a href="${receiptUrl}" target="_blank" rel="noopener" class="block overflow-hidden rounded-2xl border border-white/15">
+                      <img src="${receiptUrl}" alt="Receipt" class="w-full max-h-64 object-contain bg-black/40" />
+                    </a>
+                    <a href="${receiptUrl}" target="_blank" rel="noopener" class="inline-flex items-center gap-1.5 text-amber-300 font-black hover:underline">
+                      🔍 ${isAr ? 'فتح صورة الإيصال بالحجم الكامل' : 'Open full receipt image'}
+                    </a>
+                  </div>
+                ` : (verStatus === 'pending_review' ? `
+                  <div class="text-amber-300 font-bold">⚠️ ${isAr ? 'لم يتم إرفاق صورة إيصال لهذا الطلب.' : 'No receipt image attached.'}</div>
+                ` : '')}
+                ${verStatus === 'pending_review' && typeof window.reviewPaymentReceipt === 'function' ? `
+                  <div class="flex flex-wrap gap-2 pt-1">
+                    <button type="button" onclick="reviewOrderReceiptFromModal('${ord.id}', 'verified')" class="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black">
+                      ✅ ${isAr ? 'اعتماد التحويل (قيد التجهيز)' : 'Approve Receipt'}
+                    </button>
+                    <button type="button" onclick="reviewOrderReceiptFromModal('${ord.id}', 'rejected')" class="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black">
+                      ❌ ${isAr ? 'رفض الإيصال' : 'Reject Receipt'}
+                    </button>
+                  </div>
+                ` : ''}
+              </div>
+            ` : ''}
 
             <div class="space-y-2">
               <h3 class="text-xs font-black text-muted uppercase">${isAr ? 'منتجات الطلب' : 'Order Items'}</h3>
@@ -12112,7 +12574,21 @@ function renderFullscreenCustomerCheckout(invData) {
       pushAppHistoryState(false);
     }
 
-    function closeFullscreenOrderDetails() {
+async function reviewOrderReceiptFromModal(orderId, decision) {
+      if (typeof window.reviewPaymentReceipt !== 'function') return;
+      await window.reviewPaymentReceipt(orderId, decision);
+      try {
+        if (typeof refreshFulfillmentOrdersFromSource === 'function') {
+          await refreshFulfillmentOrdersFromSource();
+        }
+      } catch (err) {
+        console.warn('refreshFulfillmentOrdersFromSource warning:', err);
+      }
+      if (document.getElementById('fulfillment-fullscreen-modal') && state.activeOrderModalId === orderId) {
+        openFullscreenOrderDetails(orderId);
+      }
+    }
+            function closeFullscreenOrderDetails() {
       state.activeOrderModalId = null;
       document.getElementById('fulfillment-fullscreen-modal').classList.add('hidden');
       pushAppHistoryState(false);
