@@ -1492,7 +1492,7 @@ async function syncStoreAndInvoiceToCloud() {
     }
 
     function normalizeOrderStatus(rawStatus) {
-      const allowed = ['pending', 'preparing', 'shipped', 'completed', 'cancelled'];
+      const allowed = ['pending', 'preparing', 'packing', 'ready', 'shipped', 'completed', 'cancelled'];
       const cleaned = String(rawStatus || '').trim().toLowerCase();
       if (allowed.includes(cleaned)) return cleaned;
 
@@ -1509,6 +1509,115 @@ async function syncStoreAndInvoiceToCloud() {
         cancel: 'cancelled'
       };
       return mapAliases[cleaned] || 'pending';
+    }
+
+    function extractPaymentReferenceFromNotes(notes) {
+      const match = String(notes || '').match(/(?:payment\s*)?(?:reference|ref|مرجع|تحويل|transfer)(?:[^:：\n|—]*)[:：]\s*([^—\n|]+)/i);
+      return match ? match[1].trim() : '';
+    }
+
+    function readOrderPaymentField(order, fieldNames) {
+      const sources = [
+        order,
+        order?.metadata,
+        order?.raw,
+        order?.metadata?.raw,
+        order?.raw?.metadata
+      ];
+      for (const source of sources) {
+        if (!source || typeof source !== 'object') continue;
+        for (const fieldName of fieldNames) {
+          const value = source[fieldName];
+          if (value != null && String(value).trim()) return value;
+        }
+      }
+      return '';
+    }
+
+    function resolveOrderPaymentReference(order) {
+      return String(readOrderPaymentField(order, [
+        'paymentReference',
+        'payment_reference',
+        'paymentRef',
+        'reference_number',
+        'transfer_reference'
+      ]) || '').trim() ||
+        extractPaymentReferenceFromNotes(order?.notes) ||
+        extractPaymentReferenceFromNotes(order?.raw?.notes) ||
+        extractPaymentReferenceFromNotes(order?.metadata?.notes);
+    }
+
+    function mapPaymentRejectionReasonLabel(codeOrText) {
+      const reason = String(codeOrText ?? '').trim();
+      if (!reason) return '';
+      const normalized = reason.toLowerCase().replace(/[\s-]+/g, '_');
+      const labels = {
+        insufficient_amount: 'لم يتم تحويل المبلغ بشكل كامل (مبلغ ناقص)',
+        incomplete_amount: 'لم يتم تحويل المبلغ بشكل كامل (مبلغ ناقص)',
+        invalid_reference: 'رقم الحوالة / الرقم المرجعي غير صالح',
+        invalid_transfer_reference: 'رقم الحوالة / الرقم المرجعي غير صالح',
+        not_transferred: 'لم يتم التحويل أساساً',
+        transfer_not_made: 'لم يتم التحويل أساساً',
+        other: 'سبب آخر'
+      };
+      if (labels[normalized]) return labels[normalized];
+      const otherText = reason.match(/^(?:other|سبب_آخر|سبب آخر)\s*[:：]\s*(.*)$/i);
+      if (otherText) return otherText[1].trim() ? `سبب آخر: ${otherText[1].trim()}` : 'سبب آخر';
+      return reason;
+    }
+
+    function resolveOrderPaymentChannelCode(order) {
+      return String(readOrderPaymentField(order, [
+        'paymentChannelCode',
+        'payment_channel_code',
+        'channel_code'
+      ]) || '').trim();
+    }
+
+    function resolveOrderPaymentChannelId(order) {
+      return readOrderPaymentField(order, ['paymentChannelId', 'payment_channel_id']) || null;
+    }
+
+    function resolveOrderPaymentChannelName(order, isAr) {
+      const localizedName = readOrderPaymentField(order, isAr
+        ? ['paymentChannelNameAr', 'payment_channel_name_ar']
+        : ['paymentChannelNameEn', 'payment_channel_name_en']);
+      return String(
+        localizedName ||
+        readOrderPaymentField(order, ['paymentChannelName', 'payment_channel_name', 'channel_name']) ||
+        ''
+      ).trim();
+    }
+
+    function resolvePaymentChannelLabel(order, channelCode, isAr) {
+      const channelId = resolveOrderPaymentChannelId(order);
+      const directName = resolveOrderPaymentChannelName(order, isAr);
+      const channels = window.__awsaPaymentsState?.channels;
+      const match = Array.isArray(channels)
+        ? channels.find((channel) =>
+            (channelId && String(channel.id) === String(channelId)) ||
+            (channelCode && String(channel.code || '').trim().toLowerCase() === channelCode.toLowerCase())
+          )
+        : null;
+      const label = directName || String(
+        (isAr ? match?.name_ar : match?.name_en) ||
+        match?.name_ar ||
+        match?.name_en ||
+        ''
+      ).trim();
+      return label
+        ? (channelCode && channelCode.toLowerCase() !== label.toLowerCase() ? `${label} (${channelCode})` : label)
+        : channelCode;
+    }
+
+    function logMissingTransferReference(order, context) {
+      const method = String(readOrderPaymentField(order, ['paymentMethod', 'payment_method']) || 'cash').trim().toLowerCase();
+      const isCash = ['cash', 'cod', 'cash_on_delivery', 'دفع عند الاستلام', 'كاش'].includes(method);
+      if (isCash || resolveOrderPaymentReference(order)) return;
+      console.debug('Transfer order has no payment reference', {
+        orderId: order?.id || order?.order_number || order?.dbId,
+        context
+      });
     }
 
 // دوال مساعدة لخصم وإرجاع الكميات من المخزون الموحد في Supabase
@@ -1663,12 +1772,19 @@ async function syncOrderToCloud(orderObj, includeItems = true) {
 
         const normalizedStatus = normalizeOrderStatus(orderObj.status);
 
+        const paymentReference = resolveOrderPaymentReference(orderObj) ||
+          extractPaymentReferenceFromNotes(notesText);
+        const paymentChannelCode = resolveOrderPaymentChannelCode(orderObj);
+        const paymentChannelId = resolveOrderPaymentChannelId(orderObj);
         const orderPayload = {
           id: orderUuid,
           order_number: String(orderObj.id || ''),
           source: orderObj.source || 'storefront',
           invoice_type: orderObj.invoiceType || orderObj.invoice_type || 'standard',
           payment_method: orderObj.paymentMethod || orderObj.payment_method || 'cash',
+          payment_reference: paymentReference || null,
+          payment_channel_code: paymentChannelCode || null,
+          payment_channel_id: paymentChannelId,
           customer_name: orderObj.customerName || orderObj.customer_name || 'عميل المتجر',
           customer_phone: orderObj.phone || orderObj.customer_phone || '',
           customer_address: orderObj.address || orderObj.customer_address || '',
@@ -1743,80 +1859,136 @@ async function syncOrderToCloud(orderObj, includeItems = true) {
         return false;
       }
     }
-        async function updateOrderStatusInCloud(orderObj, newStatus) {
+    async function updateOrderStatusInCloud(orderObj, newStatus) {
       if (!sb || !orderObj) return false;
       try {
         const nowIso = new Date().toISOString();
-        const candidateIds = Array.from(
-          new Set(
-            [orderObj.dbId, orderObj.id]
-              .map((v) => (v == null ? '' : String(v).trim()))
-              .filter(Boolean)
-          )
+        const orderUuid = String(
+          orderObj.dbId || orderObj.dbid || orderObj.uuid || orderObj.order_id || orderObj.id || ''
+        ).trim();
+        const nextStatus = String(newStatus || '').trim().toLowerCase();
+        if (!orderUuid) {
+          console.warn('Order status update blocked: missing order ID', orderObj);
+          showToast(
+            state.lang === 'ar'
+              ? 'تعذر تحديث حالة الطلب: معرّف الطلب مفقود'
+              : 'Could not update order status: order ID is missing',
+            '⚠️'
+          );
+          return false;
+        }
+        if (!UUID_REGEX.test(orderUuid)) {
+          console.error('Order status update requires a valid order UUID:', orderUuid);
+          showToast(state.lang === 'ar' ? 'تعذر تحديث الطلب: معرّف قاعدة البيانات غير صالح' : 'Could not update order: invalid database ID', '⚠️');
+          return false;
+        }
+
+        const currentUser = state?.currentUser || {};
+        const paymentMethod = String(orderObj.paymentMethod || orderObj.payment_method || 'cash').toLowerCase();
+        const verificationStatus = String(
+          orderObj.paymentVerificationStatus ||
+          orderObj.payment_verification_status ||
+          (paymentMethod === 'cash' ? 'not_required' : 'pending_review')
+        ).trim().toLowerCase();
+        const reviewer = String(
+          orderObj.paymentVerifiedBy ||
+          orderObj.payment_verified_by ||
+          currentUser.name ||
+          currentUser.email ||
+          'staff'
         );
 
-        let updatedOk = false;
-
-        for (const idVal of candidateIds) {
-          const { data, error } = await sb
-            .from('orders')
-            .update({ status: newStatus, updated_at: nowIso })
-            .eq('id', idVal)
-            .select('id, status, updated_at');
-
+        let updatedByRpc = false;
+        if (typeof sb.rpc === 'function') {
+          const { data, error } = await sb.rpc('erp_update_order_review', {
+            p_order_id: orderUuid,
+            p_status: nextStatus,
+            p_verification_status: verificationStatus,
+            p_verified_by: reviewer
+          });
           if (error) {
-            console.error('Supabase order status update error:', error);
+            console.error('Supabase order status RPC error:', error);
+            showToast(error.message || (state.lang === 'ar' ? 'تعذر تحديث حالة الطلب' : 'Could not update order status'), '⚠️');
             return false;
           }
+          updatedByRpc = Array.isArray(data) ? data.length > 0 : Boolean(data);
+        }
 
-          if (Array.isArray(data) && data.length > 0) {
-            orderObj.dbId = data[0].id;
-            updatedOk = true;
-            break;
+        if (!updatedByRpc) {
+          const { error } = await sb
+            .from('orders')
+            .update({ status: nextStatus, updated_at: nowIso })
+            .eq('id', orderUuid);
+          if (error) {
+            console.error('Supabase order status update error:', error);
+            showToast(error.message || (state.lang === 'ar' ? 'تعذر تحديث حالة الطلب' : 'Could not update order status'), '⚠️');
+            return false;
           }
         }
 
-        if (!updatedOk) {
-          const orderCode = String(orderObj.order_number || orderObj.id || '').trim();
-          if (orderCode) {
-            const { data: byCodeData, error: byCodeError } = await sb
-              .from('orders')
-              .update({ status: newStatus, updated_at: nowIso })
-              .eq('order_number', orderCode)
-              .select('id, status, updated_at');
-
-            if (byCodeError) {
-              console.error('Supabase order status update by order_number error:', byCodeError);
-              return false;
-            }
-
-            if (Array.isArray(byCodeData) && byCodeData.length > 0) {
-              orderObj.dbId = byCodeData[0].id;
-              updatedOk = true;
-            }
+        const { data: orderById, error: idVerifyError } = await sb
+          .from('orders')
+          .select('id, status, updated_at')
+          .eq('id', orderUuid)
+          .maybeSingle();
+        let savedOrder = orderById;
+        let verifyError = idVerifyError;
+        let orderNumberVerifyError = null;
+        let verificationColumn = 'id';
+        const fallbackOrderNumber = String(
+          orderObj.order_number || orderObj.orderNumber || orderObj.id || ''
+        ).trim();
+        if (
+          !verifyError &&
+          !savedOrder &&
+          fallbackOrderNumber &&
+          !UUID_REGEX.test(fallbackOrderNumber) &&
+          fallbackOrderNumber !== orderUuid
+        ) {
+          const { data: orderByNumber, error } = await sb
+            .from('orders')
+            .select('id, status, updated_at')
+            .eq('order_number', fallbackOrderNumber)
+            .maybeSingle();
+          orderNumberVerifyError = error;
+          if (orderNumberVerifyError) {
+            verifyError = orderNumberVerifyError;
+          } else if (orderByNumber) {
+            savedOrder = orderByNumber;
+            verificationColumn = 'order_number';
           }
         }
-
-        if (!updatedOk) {
-          if (!orderObj.dbId && orderObj.id) {
-            orderObj.dbId = ensureUuid(orderObj.id, `awsa-ord-${orderObj.id}`);
-          }
-          updatedOk = await syncOrderToCloud(orderObj, true);
+        const savedStatus = String(savedOrder?.status || '').trim().toLowerCase();
+        if (verifyError || !savedOrder || savedStatus !== nextStatus) {
+          console.error(
+            'Supabase order status verification diagnostics:',
+            idVerifyError,
+            orderNumberVerifyError,
+            updatedByRpc,
+            nextStatus
+          );
+          console.error('Supabase order status verification failed:', verifyError || {
+            orderId: orderUuid,
+            verificationColumn,
+            expectedStatus: nextStatus,
+            actualStatus: savedStatus
+          });
+          showToast(
+            state.lang === 'ar'
+              ? 'لم يتم حفظ حالة الطلب المطلوبة؛ لم يتم اعتماد الحالة المحلية'
+              : 'The requested order status was not saved; local status was not committed',
+            '⚠️'
+          );
+          return false;
         }
 
-        if (updatedOk) {
-          orderObj.status = newStatus;
-          // إرجاع الكميات إلى المخزون إذا أصبحت الحالة ملغياً أو مرتجعاً
-          if (isCancelledOrReturnedStatus(newStatus)) {
-            await restoreStockOnceForOrder(orderObj);
-          } else {
-            await deductStockOnceForOrder(orderObj);
-          }
-        }
-
-        return updatedOk;
+        orderObj.dbId = savedOrder.id;
+        orderObj.status = savedStatus;
+        orderObj.updatedAt = savedOrder.updated_at || nowIso;
+        return true;
       } catch (e) {
         console.warn('Order status cloud update warning:', e.message);
+        showToast(state.lang === 'ar' ? 'تعذر تحديث حالة الطلب' : 'Could not update order status', '⚠️');
         return false;
       }
     }
@@ -2244,15 +2416,21 @@ async function hydrateFromSupabase(options = {}) {
           ''
         ).trim();
 
-        const paymentMethod = o.payment_method || 'cash';
-        const paymentChannelCode = String(o.payment_channel_code || '').trim();
-        const paymentChannelId = o.payment_channel_id || null;
-        const paymentReference = String(o.payment_reference || '').trim();
+        const paymentMethod = readOrderPaymentField(o, ['paymentMethod', 'payment_method']) || 'cash';
+        const paymentChannelCode = resolveOrderPaymentChannelCode(o);
+        const paymentChannelId = resolveOrderPaymentChannelId(o);
+        const paymentChannelName = readOrderPaymentField(o, ['paymentChannelName', 'payment_channel_name', 'channel_name']);
+        const paymentChannelNameAr = readOrderPaymentField(o, ['paymentChannelNameAr', 'payment_channel_name_ar']);
+        const paymentChannelNameEn = readOrderPaymentField(o, ['paymentChannelNameEn', 'payment_channel_name_en']);
+        const paymentReference = resolveOrderPaymentReference({ ...o, notes: rawNotes });
         const paymentReceiptUrl = String(o.payment_receipt_url || '').trim();
         const rawVerStatus = String(o.payment_verification_status || '').trim().toLowerCase();
         const paymentVerificationStatus = rawVerStatus || (String(paymentMethod).toLowerCase() === 'cash' ? 'not_required' : 'pending_review');
         const paymentVerifiedBy = o.payment_verified_by || null;
         const paymentVerifiedAt = o.payment_verified_at || null;
+        const paymentRejectionReason = readOrderPaymentField(o, ['paymentRejectionReason', 'payment_rejection_reason']) || null;
+        const paymentRejectedBy = readOrderPaymentField(o, ['paymentRejectedBy', 'payment_rejected_by']) || null;
+        const paymentRejectedAt = readOrderPaymentField(o, ['paymentRejectedAt', 'payment_rejected_at']) || null;
 
         return {
           id: code,
@@ -2265,6 +2443,12 @@ async function hydrateFromSupabase(options = {}) {
           payment_channel_code: paymentChannelCode,
           paymentChannelId,
           payment_channel_id: paymentChannelId,
+          paymentChannelName,
+          payment_channel_name: paymentChannelName,
+          paymentChannelNameAr,
+          payment_channel_name_ar: paymentChannelNameAr,
+          paymentChannelNameEn,
+          payment_channel_name_en: paymentChannelNameEn,
           paymentReference,
           payment_reference: paymentReference,
           paymentReceiptUrl,
@@ -2275,6 +2459,12 @@ async function hydrateFromSupabase(options = {}) {
           payment_verified_by: paymentVerifiedBy,
           paymentVerifiedAt,
           payment_verified_at: paymentVerifiedAt,
+          paymentRejectionReason,
+          payment_rejection_reason: paymentRejectionReason,
+          paymentRejectedBy,
+          payment_rejected_by: paymentRejectedBy,
+          paymentRejectedAt,
+          payment_rejected_at: paymentRejectedAt,
           cashierName: resolvedCashierName,
           cashier_name: resolvedCashierName,
           customerName: o.customer_name || 'عميل المتجر',
@@ -7133,12 +7323,15 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
       );
       const rateUsed = (state.storeSelectedCurrency !== 'YER' && activeCurrObj) ? Number(activeCurrObj.rateToYer) || 1 : 1;
 
+      const paymentReference = extractPaymentReferenceFromNotes(custNotes);
       const newOrder = {
         id: 'ORD-' + String(Date.now()).slice(-5),
         dbId: generateUuidV4(),
         source: 'storefront',
         invoiceType: 'standard',
         paymentMethod: 'cash',
+        paymentReference: paymentReference || null,
+        payment_reference: paymentReference || null,
         customerName: custName,
         phone: custPhone,
         address: custAddress,
@@ -7393,6 +7586,8 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
                     const isCancelled = ord.status === 'cancelled';
                     const ordItems = Array.isArray(ord.items) ? ord.items : [];
                     const itemsSummary = ordItems.map((it) => `${it.nameAr || it.product_name} (${it.shadeAr || it.shade_name || 'قياسي'}) ×${it.qty || it.quantity || 1}`).join('، ');
+                    const paymentVerificationStatus = String(ord.paymentVerificationStatus || ord.payment_verification_status || '').trim().toLowerCase();
+                    const paymentRejectionReason = mapPaymentRejectionReasonLabel(ord.paymentRejectionReason || ord.payment_rejection_reason);
                     return `
                       <div class="p-3 rounded-2xl jarir-subtle space-y-1.5 ${isCancelled ? 'border border-red-500/40 bg-red-500/5' : ''}">
                         <div class="flex items-center justify-between gap-2">
@@ -7403,6 +7598,12 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
                         </div>
                         <div class="text-xs font-bold">${ord.customerName} ${ord.phone ? `• <span class="font-mono">${ord.phone}</span>` : ''} • ${formatStorePrice(ord.totalYer || 0, selectedCurr, isAr)}</div>
                         ${itemsSummary ? `<div class="text-[11px] text-muted font-bold line-clamp-2">${itemsSummary}</div>` : ''}
+                        ${paymentVerificationStatus === 'rejected' ? `
+                          <div class="rounded-xl border border-rose-400/35 bg-rose-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-rose-100">
+                            <div class="font-black">${isAr ? 'تم رفض الإيصال وليس الطلب؛ يمكنك إعادة التحويل أو استكمال المبلغ.' : 'Receipt rejected, not the order. You can transfer again or complete the missing amount.'}</div>
+                            ${paymentRejectionReason ? `<div class="mt-1">${isAr ? 'السبب:' : 'Reason:'} ${escapeErpReviewHtml(paymentRejectionReason)}</div>` : ''}
+                          </div>
+                        ` : ''}
                         ${isCancelled ? `
                           <div class="text-[11px] font-black text-red-400 bg-red-500/10 px-2.5 py-1.5 rounded-lg">
                             ${isAr ? 'تم إلغاء هذا الطلب وتحديث حالته إلى ملغي.' : 'This order has been cancelled.'}
@@ -7614,6 +7815,10 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
       const isAr = state.lang === 'ar';
       const order = state.orders.find((o) => o.id === orderId);
       if (!order || !['delivered', 'cancelled', 'returned'].includes(order.status)) return;
+      if (String(order.source || '').trim().toLowerCase() === 'pos') {
+        showToast(isAr ? 'لا يمكن حذف فواتير نقاط البيع المالية' : 'Financial POS invoices cannot be deleted', '⚠️');
+        return;
+      }
 
       const confirmed = await askActionConfirmation({
         type: 'delete',
@@ -7641,7 +7846,9 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
     async function deleteSelectedDeliveredOrders() {
       const isAr = state.lang === 'ar';
       const targets = state.orders.filter(
-        (o) => ['delivered', 'cancelled', 'returned'].includes(o.status) && state.selectedDeliveredOrderIds.includes(o.id)
+        (o) => String(o.source || '').trim().toLowerCase() !== 'pos' &&
+          ['delivered', 'cancelled', 'returned'].includes(o.status) &&
+          state.selectedDeliveredOrderIds.includes(o.id)
       );
       const validIds = targets.map((o) => o.id);
       if (validIds.length === 0) return;
@@ -7708,6 +7915,13 @@ async function cancelOrderAction(orderId, event) {
       });
       if (!confirmed) return;
 
+      if (sb) {
+        if (!await updateOrderStatusInCloud(order, 'cancelled')) return;
+      } else {
+        order.status = 'cancelled';
+        order.updatedAt = new Date().toISOString();
+      }
+
       let restoredStock = false;
       if (willRestoreStock) {
         if ((!Array.isArray(order.items) || order.items.length === 0) && typeof sb !== 'undefined' && sb && order.dbId) {
@@ -7742,13 +7956,9 @@ async function cancelOrderAction(orderId, event) {
         }
       }
 
-      order.status = 'cancelled';
-      order.updatedAt = new Date().toISOString();
       persistAppState();
 
-      const cloudOps = [updateOrderStatusInCloud(order, 'cancelled')];
-      if (restoredStock) cloudOps.push(syncProductsToCloud());
-      await Promise.all(cloudOps);
+      if (restoredStock) await syncProductsToCloud();
 
       renderActiveScreen();
       if (!document.getElementById('customer-storefront-overlay').classList.contains('hidden')) renderCustomerStorefront();
@@ -7811,12 +8021,20 @@ async function refreshFulfillmentOrdersFromSource(btnEl = null) {
               const marketerRate = Number(o.marketer_commission_rate) || 0;
               const marketerAmount = Number(o.marketer_commission_amount) || 0;
               const isAssigned = Boolean(o.marketer_assigned === true || marketerName);
-              const paymentMethod = o.payment_method || 'cash';
-              const paymentChannelCode = String(o.payment_channel_code || '').trim();
-              const paymentReference = String(o.payment_reference || '').trim();
+              const paymentMethod = readOrderPaymentField(o, ['paymentMethod', 'payment_method']) || 'cash';
+              const paymentChannelCode = resolveOrderPaymentChannelCode(o);
+              const paymentChannelId = resolveOrderPaymentChannelId(o);
+              const paymentChannelName = readOrderPaymentField(o, ['paymentChannelName', 'payment_channel_name', 'channel_name']);
+              const paymentChannelNameAr = readOrderPaymentField(o, ['paymentChannelNameAr', 'payment_channel_name_ar']);
+              const paymentChannelNameEn = readOrderPaymentField(o, ['paymentChannelNameEn', 'payment_channel_name_en']);
+              const rawNotes = String(o.notes || '').trim();
+              const paymentReference = resolveOrderPaymentReference({ ...o, notes: rawNotes });
               const paymentReceiptUrl = String(o.payment_receipt_url || '').trim();
               const rawVerStatus = String(o.payment_verification_status || '').trim().toLowerCase();
               const paymentVerificationStatus = rawVerStatus || (paymentMethod === 'cash' ? 'not_required' : 'pending_review');
+              const paymentRejectionReason = readOrderPaymentField(o, ['paymentRejectionReason', 'payment_rejection_reason']) || null;
+              const paymentRejectedBy = readOrderPaymentField(o, ['paymentRejectedBy', 'payment_rejected_by']) || null;
+              const paymentRejectedAt = readOrderPaymentField(o, ['paymentRejectedAt', 'payment_rejected_at']) || null;
 
               return {
                 id: code,
@@ -7827,6 +8045,14 @@ async function refreshFulfillmentOrdersFromSource(btnEl = null) {
                 payment_method: paymentMethod,
                 paymentChannelCode,
                 payment_channel_code: paymentChannelCode,
+                paymentChannelId,
+                payment_channel_id: paymentChannelId,
+                paymentChannelName,
+                payment_channel_name: paymentChannelName,
+                paymentChannelNameAr,
+                payment_channel_name_ar: paymentChannelNameAr,
+                paymentChannelNameEn,
+                payment_channel_name_en: paymentChannelNameEn,
                 paymentReference,
                 payment_reference: paymentReference,
                 paymentReceiptUrl,
@@ -7837,13 +8063,19 @@ async function refreshFulfillmentOrdersFromSource(btnEl = null) {
                 payment_verified_by: o.payment_verified_by || null,
                 paymentVerifiedAt: o.payment_verified_at || null,
                 payment_verified_at: o.payment_verified_at || null,
+                paymentRejectionReason,
+                payment_rejection_reason: paymentRejectionReason,
+                paymentRejectedBy,
+                payment_rejected_by: paymentRejectedBy,
+                paymentRejectedAt,
+                payment_rejected_at: paymentRejectedAt,
                 customerName: o.customer_name || 'عميل المتجر',
                 phone: o.customer_phone || '',
                 address: o.customer_address || '',
                 totalYer: Number(o.total_amount ?? o.subtotal ?? 0) || 0,
                 status: normalizedStatus,
                 createdAt: o.created_at ? String(o.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10),
-                notes: o.notes || '',
+                notes: rawNotes,
                 items: resolvedItems,
                 marketerId: o.marketer_id || null,
                 marketer_id: o.marketer_id || null,
@@ -7957,9 +8189,11 @@ function renderFulfillmentModule(isAr) {
       };
 
       const renderPaymentVerificationBadge = (ord) => {
-        const method = String(ord?.paymentMethod || ord?.payment_method || 'cash').trim().toLowerCase();
-        const channelCode = String(ord?.paymentChannelCode || ord?.payment_channel_code || '').trim();
-        const refCode = String(ord?.paymentReference || ord?.payment_reference || '').trim();
+        const method = String(readOrderPaymentField(ord, ['paymentMethod', 'payment_method']) || 'cash').trim().toLowerCase();
+        const channelCode = resolveOrderPaymentChannelCode(ord);
+        const channelLabel = resolvePaymentChannelLabel(ord, channelCode, isAr);
+        const refCode = resolveOrderPaymentReference(ord);
+        logMissingTransferReference(ord, 'fulfillment-badge');
         const receiptUrl = String(ord?.paymentReceiptUrl || ord?.payment_receipt_url || '').trim();
         const rawVer = String(ord?.paymentVerificationStatus || ord?.payment_verification_status || '').trim().toLowerCase();
 
@@ -7989,7 +8223,7 @@ function renderFulfillmentModule(isAr) {
           },
         };
         const m = metaMap[verStatus] || metaMap.pending_review;
-        const extra = [channelCode, refCode ? `#${refCode}` : ''].filter(Boolean).join(' • ');
+        const extra = [channelLabel, refCode ? `#${refCode}` : ''].filter(Boolean).join(' • ');
 
         return `
           <span class="px-2 py-0.5 rounded-lg text-[10px] font-black ${m.cls}">
@@ -8032,7 +8266,7 @@ function renderFulfillmentModule(isAr) {
         : (showingCompletedOrders ? completedOrders : storeOrders);
 
       const removableIds = visibleOrders
-        .filter((o) => ['delivered', 'completed', 'cancelled', 'returned'].includes(String(o.status || '').toLowerCase()))
+        .filter((o) => !isPosOrder(o) && ['delivered', 'completed', 'cancelled', 'returned'].includes(String(o.status || '').toLowerCase()))
         .map((o) => o.id);
       const selectedRemovableCount = (Array.isArray(state.selectedDeliveredOrderIds) ? state.selectedDeliveredOrderIds : [])
         .filter((id) => removableIds.includes(id)).length;
@@ -8107,7 +8341,7 @@ function renderFulfillmentModule(isAr) {
                 ? 'delivered'
                 : ord.status;
               const st = ORDER_STATUS_META[effectiveStatus] || ORDER_STATUS_META.pending;
-              const isRemovable = ['delivered', 'completed', 'cancelled', 'returned'].includes(effectiveStatus);
+              const isRemovable = !isPos && ['delivered', 'completed', 'cancelled', 'returned'].includes(effectiveStatus);
               const canCancel = !['delivered', 'completed', 'cancelled', 'returned'].includes(effectiveStatus) && ord.invoiceType !== 'return';
               const isChecked = (Array.isArray(state.selectedDeliveredOrderIds) ? state.selectedDeliveredOrderIds : []).includes(ord.id);
               const itemsArr = Array.isArray(ord.items) ? ord.items : [];
@@ -8124,7 +8358,7 @@ function renderFulfillmentModule(isAr) {
                 : (Number(ord.totalYer) > 0 ? Number(ord.totalYer) : itemsSum);
               const itemsPreview = itemsArr.slice(0, 3).map((it) => `${it.nameAr || it.product_name} (${it.shadeAr || it.shade_name || 'قياسي'}) ×${it.qty || it.quantity || 1}`).join('، ');
               const displayOrderCode = ord.orderNumber || ord.order_number || ord.id;
-              const paymentRef = String(ord.paymentReference || ord.payment_reference || '').trim();
+              const paymentRef = resolveOrderPaymentReference(ord);
               const deleteOrderArg = String(ord.id || ord.dbId || ord.orderNumber || ord.order_number || '').replace(/'/g, "\\'");
 
               return `
@@ -8184,6 +8418,11 @@ function renderFulfillmentModule(isAr) {
           .some((val) => String(val) === String(orderKey))
       );
       const primaryId = matched?.id || orderKey;
+
+      if (matched && String(matched.source || '').trim().toLowerCase() === 'pos') {
+        showToast(state.lang === 'ar' ? 'لا يمكن حذف فواتير نقاط البيع المالية' : 'Financial POS invoices cannot be deleted', '⚠️');
+        return;
+      }
 
       if (typeof deleteDeliveredOrder === 'function') {
         const beforeLen = ordersArr.length;
@@ -8328,6 +8567,161 @@ function togglePaymentChannelFieldsByType() {
         if (el) el.required = false;
       });
     }
+
+    let activeAwsaSelectPicker = null;
+    let awsaSelectPickerSequence = 0;
+
+    function enhanceAwsaSelect(root = document) {
+      const selects = root.querySelectorAll('select[data-awsa-custom-select]');
+      selects.forEach((select) => {
+        const selectedOption = select.options[select.selectedIndex];
+        if (select.dataset.awsaSelectEnhanced === 'true') {
+          const valueLabel = select.parentElement?.querySelector('[data-awsa-select-value]');
+          if (valueLabel) valueLabel.textContent = selectedOption?.textContent.trim() || '';
+          return;
+        }
+
+        const wrapper = document.createElement('div');
+        wrapper.className = 'relative w-full';
+        select.parentNode.insertBefore(wrapper, select);
+        wrapper.appendChild(select);
+        select.dataset.awsaSelectEnhanced = 'true';
+        select.setAttribute('aria-hidden', 'true');
+        select.tabIndex = -1;
+        Object.assign(select.style, {
+          position: 'absolute',
+          width: '1px',
+          height: '1px',
+          padding: '0',
+          margin: '-1px',
+          overflow: 'hidden',
+          clip: 'rect(0, 0, 0, 0)',
+          whiteSpace: 'nowrap',
+          border: '0',
+          opacity: '0',
+          pointerEvents: 'none'
+        });
+
+        const direction = select.closest('[dir]')?.getAttribute('dir') || document.documentElement.dir || 'rtl';
+        const trigger = document.createElement('button');
+        trigger.type = 'button';
+        trigger.dir = direction;
+        trigger.className = 'w-full min-h-[48px] px-4 py-3 rounded-2xl bg-[#0B0B0D] border-2 border-[#D4AF37]/55 hover:border-[#D4AF37] focus:border-[#D4AF37] focus:outline-none text-sm md:text-base text-white flex items-center justify-between gap-3 text-right cursor-pointer transition';
+        trigger.setAttribute('aria-haspopup', 'dialog');
+        trigger.setAttribute('aria-expanded', 'false');
+        trigger.setAttribute('aria-label', select.getAttribute('aria-label') || 'Select an option');
+
+        const valueLabel = document.createElement('span');
+        valueLabel.dataset.awsaSelectValue = 'true';
+        valueLabel.className = 'truncate';
+        valueLabel.textContent = selectedOption?.textContent.trim() || '';
+        const arrow = document.createElement('span');
+        arrow.className = 'shrink-0 text-[#D4AF37] text-lg leading-none';
+        arrow.setAttribute('aria-hidden', 'true');
+        arrow.textContent = '⌄';
+        trigger.append(valueLabel, arrow);
+        wrapper.appendChild(trigger);
+
+        select.addEventListener('change', () => {
+          const currentOption = select.options[select.selectedIndex];
+          valueLabel.textContent = currentOption?.textContent.trim() || '';
+        });
+
+        trigger.addEventListener('click', () => {
+          if (activeAwsaSelectPicker) activeAwsaSelectPicker.close();
+
+          const pickerId = `awsa-select-picker-${++awsaSelectPickerSequence}`;
+          const overlay = document.createElement('div');
+          overlay.id = pickerId;
+          overlay.className = 'fixed inset-0 z-[1000001] flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5';
+          overlay.dir = direction;
+          overlay.setAttribute('role', 'presentation');
+
+          const panel = document.createElement('section');
+          panel.className = 'w-full max-w-lg max-h-[85vh] flex flex-col rounded-3xl border-2 border-[#D4AF37]/65 bg-[#141418] text-white shadow-2xl overflow-hidden';
+          panel.setAttribute('role', 'dialog');
+          panel.setAttribute('aria-modal', 'true');
+          panel.setAttribute('aria-labelledby', `${pickerId}-title`);
+
+          const header = document.createElement('div');
+          header.className = 'flex items-center justify-between gap-3 px-5 py-4 border-b border-[#D4AF37]/25';
+          const heading = document.createElement('h3');
+          heading.id = `${pickerId}-title`;
+          heading.className = 'text-base sm:text-lg font-black text-[#F5E6B3]';
+          heading.textContent = select.getAttribute('aria-label') || (direction === 'rtl' ? 'اختر نوع القناة' : 'Select channel type');
+          const closeButton = document.createElement('button');
+          closeButton.type = 'button';
+          closeButton.className = 'w-10 h-10 rounded-xl border border-white/15 text-white/80 hover:border-[#D4AF37] hover:text-[#F5E6B3] text-xl';
+          closeButton.setAttribute('aria-label', direction === 'rtl' ? 'إغلاق' : 'Close');
+          closeButton.textContent = '×';
+          header.append(heading, closeButton);
+
+          const optionsContainer = document.createElement('div');
+          optionsContainer.className = 'p-3 sm:p-4 space-y-2 overflow-y-auto overscroll-contain';
+          Array.from(select.options).forEach((option) => {
+            const isSelected = option.value === select.value;
+            const optionButton = document.createElement('button');
+            optionButton.type = 'button';
+            optionButton.disabled = option.disabled;
+            optionButton.setAttribute('role', 'option');
+            optionButton.setAttribute('aria-selected', String(isSelected));
+            optionButton.className = `w-full min-h-[52px] px-4 py-3 rounded-2xl border text-sm sm:text-base font-bold flex items-center justify-between gap-3 text-right transition disabled:opacity-40 disabled:cursor-not-allowed ${
+              isSelected
+                ? 'border-[#D4AF37] bg-[#D4AF37]/15 text-[#F5E6B3]'
+                : 'border-white/10 bg-[#0B0B0D] text-white/90 hover:border-[#D4AF37]/65 hover:bg-white/5'
+            }`;
+            const optionLabel = document.createElement('span');
+            optionLabel.textContent = (option.label || option.textContent || '').trim();
+            const checkmark = document.createElement('span');
+            checkmark.className = 'shrink-0 text-[#D4AF37] font-black';
+            checkmark.setAttribute('aria-hidden', 'true');
+            checkmark.textContent = isSelected ? '✓' : '';
+            optionButton.append(optionLabel, checkmark);
+            optionButton.addEventListener('click', () => {
+              if (option.disabled) return;
+              select.value = option.value;
+              select.dispatchEvent(new Event('change', { bubbles: true }));
+              closePicker(true);
+            });
+            optionsContainer.appendChild(optionButton);
+          });
+
+          panel.append(header, optionsContainer);
+          overlay.appendChild(panel);
+          document.body.appendChild(overlay);
+          trigger.setAttribute('aria-expanded', 'true');
+
+          const pickerState = {
+            close: closePicker
+          };
+          function closePicker(restoreFocus = false) {
+            overlay.removeEventListener('click', onBackdrop);
+            closeButton.removeEventListener('click', onClose);
+            document.removeEventListener('keydown', onKeyDown);
+            overlay.remove();
+            trigger.setAttribute('aria-expanded', 'false');
+            if (activeAwsaSelectPicker === pickerState) activeAwsaSelectPicker = null;
+            if (restoreFocus) trigger.focus();
+          }
+          function onBackdrop(event) {
+            if (event.target === overlay) closePicker();
+          }
+          function onClose() {
+            closePicker(true);
+          }
+          function onKeyDown(event) {
+            if (event.key === 'Escape') closePicker(true);
+          }
+          overlay.addEventListener('click', onBackdrop);
+          closeButton.addEventListener('click', onClose);
+          document.addEventListener('keydown', onKeyDown);
+          activeAwsaSelectPicker = pickerState;
+          const selectedButton = optionsContainer.querySelector('[aria-selected="true"]');
+          (selectedButton || closeButton).focus();
+        });
+      });
+    }
+
 function renderPaymentsBody() {
       const st = window.__awsaPaymentsState || (window.__awsaPaymentsState = { channels: [], pendingOrders: [], editingChannelId: null, loading: false });
       st.tab = 'channels';
@@ -8365,7 +8759,7 @@ function renderPaymentsBody() {
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <input id="pay-ch-code" placeholder="${isAr ? 'الرمز (mfloos, onecash, kuraimi) (اختياري)' : 'Code (Optional)'}" value="${editing?.code || ''}" class="${inputCls}" />
-              <select id="pay-ch-type" onchange="togglePaymentChannelFieldsByType()" class="${inputCls}">
+              <select id="pay-ch-type" data-awsa-custom-select="true" aria-label="${isAr ? 'نوع قناة الدفع' : 'Payment channel type'}" onchange="togglePaymentChannelFieldsByType()" class="${inputCls}">
                 <option value="wallet" ${activeType === 'wallet' ? 'selected' : ''}>${isAr ? 'محفظة إلكترونية (wallet)' : 'Wallet'}</option>
                 <option value="deposit" ${activeType === 'deposit' ? 'selected' : ''}>${isAr ? 'إيداع بنكي (deposit)' : 'Bank Deposit'}</option>
                 <option value="transfer" ${activeType === 'transfer' ? 'selected' : ''}>${isAr ? 'تحويل / حوالة (transfer)' : 'Transfer'}</option>
@@ -8422,6 +8816,7 @@ function renderPaymentsBody() {
           </div>
         </div>
       `;
+      enhanceAwsaSelect(body);
     }
 window.loadAwsaPaymentsModuleData = async function loadAwsaPaymentsModuleData() {
       const client = getAwsaSupabaseClient();
@@ -8470,70 +8865,411 @@ async function savePaymentChannelForm(e) {
         is_active: Boolean(document.getElementById('pay-ch-active')?.checked),
         updated_at: new Date().toISOString(),
       };
-      const res = id
-        ? await client.from('store_payment_channels').update(payload).eq('id', id)
-        : await client.from('store_payment_channels').insert(payload);
-      if (res.error) {
-        if (typeof showToast === 'function') showToast(res.error.message);
-        return;
+      const persistChannel = async () => {
+        const res = id
+          ? await client.from('store_payment_channels').update(payload).eq('id', id)
+          : await client.from('store_payment_channels').insert(payload);
+        if (res.error) throw res.error;
+        return true;
+      };
+
+      if (id) {
+        const isAr = state.lang === 'ar';
+        const accountNumber = payload.wallet_number || payload.account_number || payload.phone_number || (isAr ? 'غير محدد' : 'Not specified');
+        const confirmed = await window.awsaConfirmModal({
+          title: isAr ? 'تأكيد حفظ تعديل القناة' : 'Confirm Channel Changes',
+          message: isAr ? 'سيتم حفظ بيانات قناة الدفع المعدّلة.' : 'Save the updated payment channel details?',
+          meta: `${payload.name_ar} • ${isAr ? 'رقم الحساب' : 'Account'}: ${accountNumber}`,
+          type: 'edit',
+          okText: isAr ? 'حفظ التعديل' : 'Save Changes',
+          cancelText: isAr ? 'متابعة التعديل' : 'Keep Editing',
+          onConfirm: persistChannel
+        });
+        if (!confirmed) return;
+      } else {
+        try {
+          await persistChannel();
+        } catch (error) {
+          if (typeof showToast === 'function') showToast(error?.message || 'تعذر حفظ قناة الدفع');
+          return;
+        }
       }
+
       st.editingChannelId = null;
       if (typeof showToast === 'function') showToast('تم حفظ قناة الدفع');
       window.loadAwsaPaymentsModuleData();
     }
     
-    function startEditPaymentChannel(id) {
-      window.__awsaPaymentsState.editingChannelId = id;
-      renderPaymentsBody();
+    async function startEditPaymentChannel(id) {
+      const st = window.__awsaPaymentsState;
+      const channel = (st.channels || []).find((item) => String(item.id) === String(id));
+      if (!channel) return;
+      const isAr = state.lang === 'ar';
+      const accountNumber = channel.wallet_number || channel.account_number || channel.phone_number || (isAr ? 'غير محدد' : 'Not specified');
+      await window.awsaConfirmModal({
+        title: isAr ? 'تأكيد تعديل قناة الدفع' : 'Confirm Channel Edit',
+        message: isAr ? 'سيتم فتح بيانات القناة للتعديل؛ لن تُحفظ أي تغييرات قبل تأكيد الحفظ.' : 'Open this channel for editing. Changes will not be saved until confirmed.',
+        meta: `${channel.name_ar || channel.name_en || channel.code} • ${isAr ? 'رقم الحساب' : 'Account'}: ${accountNumber}`,
+        type: 'edit',
+        okText: isAr ? 'فتح التعديل' : 'Edit Channel',
+        cancelText: isAr ? 'إلغاء' : 'Cancel',
+        onConfirm: async () => {
+          st.editingChannelId = id;
+          renderPaymentsBody();
+          return true;
+        }
+      });
     }
 
-    function cancelEditPaymentChannel() {
-      window.__awsaPaymentsState.editingChannelId = null;
+    async function cancelEditPaymentChannel() {
+      const st = window.__awsaPaymentsState;
+      const channel = (st.channels || []).find((item) => String(item.id) === String(st.editingChannelId));
+      if (channel) {
+        const changedFields = [
+          ['pay-ch-name-ar', channel.name_ar],
+          ['pay-ch-name-en', channel.name_en],
+          ['pay-ch-code', channel.code],
+          ['pay-ch-type', channel.channel_type || 'wallet'],
+          ['pay-ch-rec-ar', channel.recipient_name_ar],
+          ['pay-ch-rec-en', channel.recipient_name_en],
+          ['pay-ch-phone', channel.phone_number],
+          ['pay-ch-account', channel.account_number],
+          ['pay-ch-wallet', channel.wallet_number],
+          ['pay-ch-sort', channel.sort_order ?? 0]
+        ];
+        const hasUnsavedChanges = changedFields.some(([fieldId, savedValue]) =>
+          String(document.getElementById(fieldId)?.value || '').trim() !== String(savedValue || '').trim()
+        ) || Boolean(document.getElementById('pay-ch-active')?.checked) !== Boolean(channel.is_active);
+        if (hasUnsavedChanges) {
+          const isAr = state.lang === 'ar';
+          const discard = await window.awsaConfirmModal({
+            title: isAr ? 'تغييرات غير محفوظة' : 'Unsaved Changes',
+            message: isAr ? 'سيؤدي الإلغاء إلى تجاهل التغييرات الحالية.' : 'Canceling will discard the current changes.',
+            meta: channel.name_ar || channel.name_en || channel.code,
+            type: 'edit',
+            okText: isAr ? 'تجاهل التغييرات' : 'Discard Changes',
+            cancelText: isAr ? 'متابعة التعديل' : 'Keep Editing'
+          });
+          if (!discard) return;
+        }
+      }
+      st.editingChannelId = null;
       renderPaymentsBody();
     }
 
     async function togglePaymentChannelActive(id, nextActive) {
       const client = getAwsaSupabaseClient();
       if (!client) return;
-      await client.from('store_payment_channels').update({ is_active: nextActive, updated_at: new Date().toISOString() }).eq('id', id);
+      const channel = (window.__awsaPaymentsState.channels || []).find((item) => String(item.id) === String(id));
+      const isAr = state.lang === 'ar';
+      const accountNumber = channel?.wallet_number || channel?.account_number || channel?.phone_number || (isAr ? 'غير محدد' : 'Not specified');
+      const willActivate = Boolean(nextActive);
+      const confirmed = await window.awsaConfirmModal({
+        title: isAr
+          ? (willActivate ? 'تأكيد تفعيل القناة' : 'تأكيد إلغاء تفعيل القناة')
+          : (willActivate ? 'Confirm Channel Activation' : 'Confirm Channel Deactivation'),
+        message: isAr
+          ? (willActivate
+              ? 'سيتم إظهار قناة الدفع للعملاء في المتجر.'
+              : 'سيؤدي إلغاء التفعيل إلى إخفاء القناة فوراً عن العملاء في المتجر.')
+          : (willActivate
+              ? 'This payment channel will be shown to store customers.'
+              : 'Deactivating this channel will immediately hide it from store customers.'),
+        meta: `${channel?.name_ar || channel?.name_en || channel?.code || id} • ${isAr ? 'رقم الحساب' : 'Account'}: ${accountNumber}`,
+        type: 'edit',
+        okText: isAr ? (willActivate ? 'تفعيل' : 'تعطيل') : (willActivate ? 'Activate' : 'Disable'),
+        cancelText: isAr ? 'إلغاء' : 'Cancel',
+        onConfirm: async () => {
+          const { error } = await client
+            .from('store_payment_channels')
+            .update({ is_active: willActivate, updated_at: new Date().toISOString() })
+            .eq('id', id);
+          if (error) throw error;
+          return true;
+        }
+      });
+      if (!confirmed) return;
       window.loadAwsaPaymentsModuleData();
     }
 
     async function deletePaymentChannel(id) {
       const client = getAwsaSupabaseClient();
       if (!client) return;
-      await client.from('store_payment_channels').delete().eq('id', id);
+      const channel = (window.__awsaPaymentsState.channels || []).find((item) => String(item.id) === String(id));
+      const isAr = state.lang === 'ar';
+      const accountNumber = channel?.wallet_number || channel?.account_number || channel?.phone_number || (isAr ? 'غير محدد' : 'Not specified');
+      const confirmed = await window.awsaConfirmModal({
+        title: isAr ? 'تأكيد حذف قناة الدفع' : 'Confirm Payment Channel Deletion',
+        message: isAr
+          ? 'سيؤثر الحذف على قنوات الدفع المتاحة للطلبات الجديدة فقط؛ ستبقى السجلات المالية التاريخية كما هي.'
+          : 'This affects payment channels for new orders only. Historical financial records will remain unchanged.',
+        meta: `${channel?.name_ar || channel?.name_en || channel?.code || id} • ${isAr ? 'رقم الحساب' : 'Account'}: ${accountNumber}`,
+        type: 'delete',
+        okText: isAr ? 'حذف القناة' : 'Delete Channel',
+        cancelText: isAr ? 'إبقاء القناة' : 'Keep Channel',
+        onConfirm: async () => {
+          const { error } = await client.from('store_payment_channels').delete().eq('id', id);
+          if (error) throw error;
+          return true;
+        }
+      });
+      if (!confirmed) return;
       if (window.__awsaPaymentsState.editingChannelId === id) window.__awsaPaymentsState.editingChannelId = null;
       window.loadAwsaPaymentsModuleData();
     }
 
-    async function reviewPaymentReceipt(orderId, decision) {
-      const client = getAwsaSupabaseClient();
-      if (!client) return;
-      const reviewer = state?.currentUser?.name || state?.currentUser?.email || 'staff';
-      const patch = {
-        payment_verification_status: decision,
-        payment_verified_by: reviewer,
-        payment_verified_at: new Date().toISOString(),
-      };
-      if (decision === 'verified') {
-        patch.status = 'preparing';
-      }
-      const { error } = await client.from('orders').update(patch).eq('id', orderId);
-      if (error) {
-        if (typeof showToast === 'function') showToast(error.message);
+    let paymentRejectionReasonModalActive = false;
+
+    function requestPaymentRejectionReason() {
+      if (paymentRejectionReasonModalActive) return Promise.resolve(null);
+      paymentRejectionReasonModalActive = true;
+
+      const wrapper = document.createElement('div');
+      wrapper.innerHTML = `
+        <div class="fixed inset-0 z-[1000002] flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-5" role="presentation" dir="rtl">
+          <section class="w-full max-w-lg rounded-3xl border-2 border-[#D4AF37]/65 bg-[#141418] p-5 sm:p-6 text-right text-white shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="payment-rejection-title">
+            <h3 id="payment-rejection-title" class="text-lg font-black text-[#F5E6B3]">سبب رفض الإيصال</h3>
+            <p class="mt-2 text-sm leading-relaxed text-white/70">رفض الإيصال لا يلغي الطلب؛ سيتمكن العميل من إعادة التحويل أو استكمال المبلغ.</p>
+            <fieldset class="mt-4 space-y-2">
+              <legend class="mb-2 text-xs font-bold text-white/80">اختر السبب:</legend>
+              <label class="flex cursor-pointer items-center gap-3 rounded-2xl border border-white/10 bg-[#0B0B0D] p-3 hover:border-[#D4AF37]/60">
+                <input type="radio" name="payment-rejection-reason" value="insufficient_amount" class="accent-[#D4AF37]" />
+                <span class="text-sm font-bold">لم يتم تحويل المبلغ بشكل كامل (مبلغ ناقص)</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-3 rounded-2xl border border-white/10 bg-[#0B0B0D] p-3 hover:border-[#D4AF37]/60">
+                <input type="radio" name="payment-rejection-reason" value="invalid_reference" class="accent-[#D4AF37]" />
+                <span class="text-sm font-bold">رقم الحوالة / الرقم المرجعي غير صالح</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-3 rounded-2xl border border-white/10 bg-[#0B0B0D] p-3 hover:border-[#D4AF37]/60">
+                <input type="radio" name="payment-rejection-reason" value="not_transferred" class="accent-[#D4AF37]" />
+                <span class="text-sm font-bold">لم يتم التحويل أساساً</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-3 rounded-2xl border border-white/10 bg-[#0B0B0D] p-3 hover:border-[#D4AF37]/60">
+                <input type="radio" name="payment-rejection-reason" value="other" class="accent-[#D4AF37]" />
+                <span class="text-sm font-bold">سبب آخر</span>
+              </label>
+            </fieldset>
+            <div id="payment-rejection-other-wrap" class="mt-3 hidden">
+              <label for="payment-rejection-other" class="mb-1.5 block text-xs font-bold text-white/80">تفصيل اختياري</label>
+              <textarea id="payment-rejection-other" rows="3" maxlength="500" class="w-full rounded-2xl border border-[#D4AF37]/35 bg-[#0B0B0D] p-3 text-sm text-white placeholder:text-white/40 focus:border-[#D4AF37] focus:outline-none" placeholder="اكتب السبب إن رغبت"></textarea>
+            </div>
+            <p id="payment-rejection-error" class="mt-2 hidden text-xs font-bold text-rose-300" role="alert">يرجى اختيار سبب الرفض.</p>
+            <div class="mt-5 flex flex-wrap justify-end gap-2">
+              <button type="button" data-payment-rejection-cancel class="rounded-2xl border border-white/20 px-4 py-2.5 text-sm font-bold text-white/80 hover:bg-white/5">تراجع</button>
+              <button type="button" data-payment-rejection-confirm class="rounded-2xl border border-rose-400/60 bg-rose-600/25 px-4 py-2.5 text-sm font-black text-rose-100 hover:bg-rose-600/40">تأكيد رفض الإيصال</button>
+            </div>
+          </section>
+        </div>
+      `;
+      const overlay = wrapper.firstElementChild;
+      document.body.appendChild(overlay);
+
+      return new Promise((resolve) => {
+        const finish = (reason) => {
+          overlay.removeEventListener('click', onBackdrop);
+          document.removeEventListener('keydown', onKeyDown);
+          overlay.remove();
+          paymentRejectionReasonModalActive = false;
+          resolve(reason);
+        };
+        const onBackdrop = (event) => {
+          if (event.target === overlay) finish(null);
+        };
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') finish(null);
+        };
+        const otherWrap = overlay.querySelector('#payment-rejection-other-wrap');
+        const otherInput = overlay.querySelector('#payment-rejection-other');
+        const errorMessage = overlay.querySelector('#payment-rejection-error');
+        const radioInputs = Array.from(overlay.querySelectorAll('input[name="payment-rejection-reason"]'));
+        radioInputs.forEach((radio) => {
+          radio.addEventListener('change', () => {
+            otherWrap.classList.toggle('hidden', radio.value !== 'other' || !radio.checked);
+            errorMessage.classList.add('hidden');
+          });
+        });
+        overlay.querySelector('[data-payment-rejection-cancel]').addEventListener('click', () => finish(null));
+        overlay.querySelector('[data-payment-rejection-confirm]').addEventListener('click', () => {
+          const selected = radioInputs.find((radio) => radio.checked);
+          if (!selected) {
+            errorMessage.classList.remove('hidden');
+            return;
+          }
+          const reason = selected.value === 'other'
+            ? `other${otherInput.value.trim() ? `: ${otherInput.value.trim()}` : ''}`
+            : selected.value;
+          finish(reason);
+        });
+        overlay.addEventListener('click', onBackdrop);
+        document.addEventListener('keydown', onKeyDown);
+        radioInputs[0]?.focus();
+      });
+    }
+
+    function isPaymentRejectionRpcUnavailable(error) {
+      const code = String(error?.code || '');
+      const message = String(error?.message || '');
+      return ['42883', 'PGRST202'].includes(code) ||
+        /could not find the function|function .* does not exist/i.test(message);
+    }
+
+async function reviewPaymentReceipt(orderId, decision) {
+  const client = getAwsaSupabaseClient();
+  if (!client) return;
+  const reviewer = state?.currentUser?.name || state?.currentUser?.email || 'staff';
+  const nextStatus = decision === 'verified' ? 'preparing' : null;
+  const verifiedAt = new Date().toISOString();
+
+  if (decision === 'rejected') {
+    const rejectionReason = await requestPaymentRejectionReason();
+    if (!rejectionReason) return;
+    const rejectedAt = new Date().toISOString();
+    const rejectionPatch = {
+      payment_verification_status: 'rejected',
+      payment_rejection_reason: rejectionReason,
+      payment_rejected_by: reviewer,
+      payment_rejected_at: rejectedAt
+    };
+    let rejectionRpcSucceeded = false;
+
+    if (typeof client.rpc === 'function') {
+      const rpcRes = await client.rpc('erp_reject_payment_receipt', {
+        p_order_id: orderId,
+        p_reason: rejectionReason,
+        p_rejected_by: reviewer,
+        p_status: null
+      });
+      if (!rpcRes.error) {
+        rejectionRpcSucceeded = true;
+      } else if (!isPaymentRejectionRpcUnavailable(rpcRes.error)) {
+        console.error('Payment receipt rejection RPC error:', rpcRes.error);
+        if (typeof showToast === 'function') showToast(rpcRes.error.message || 'تعذر رفض الإيصال');
         return;
       }
-      if (typeof showToast === 'function') {
-        showToast(decision === 'verified' ? 'تم اعتماد التحويل ونقل الطلب إلى قيد التجهيز' : 'تم رفض الإيصال');
-      }
-      window.loadAwsaPaymentsModuleData();
     }
+
+    if (!rejectionRpcSucceeded) {
+      const { data, error } = await client
+        .from('orders')
+        .update(rejectionPatch)
+        .eq('id', orderId)
+        .select('id, payment_verification_status, payment_rejection_reason, payment_rejected_by, payment_rejected_at');
+      if (error || !Array.isArray(data) || data.length === 0) {
+        console.error('Payment receipt rejection update error:', error || 'No order row was updated');
+        if (typeof showToast === 'function') showToast(error?.message || 'تعذر حفظ سبب رفض الإيصال');
+        return;
+      }
+    }
+
+    if (typeof state !== 'undefined' && Array.isArray(state.orders)) {
+      state.orders = state.orders.map((o) => {
+        const sameId = String(o.dbId) === String(orderId) || String(o.id) === String(orderId);
+        if (!sameId) return o;
+        return {
+          ...o,
+          paymentVerificationStatus: 'rejected',
+          payment_verification_status: 'rejected',
+          paymentRejectionReason: rejectionReason,
+          payment_rejection_reason: rejectionReason,
+          paymentRejectedBy: reviewer,
+          payment_rejected_by: reviewer,
+          paymentRejectedAt: rejectedAt,
+          payment_rejected_at: rejectedAt
+        };
+      });
+    }
+
+    if (typeof showToast === 'function') {
+      showToast('تم رفض الإيصال؛ الطلب ما زال قيد المتابعة ويمكن للعميل إعادة التحويل أو استكمال المبلغ');
+    }
+    if (typeof renderActiveScreen === 'function') renderActiveScreen();
+    window.loadAwsaPaymentsModuleData();
+    return;
+  }
+
+  let updatedRow = null;
+
+  if (typeof client.rpc === 'function') {
+    const rpcRes = await client.rpc('erp_update_order_review', {
+      p_order_id: orderId,
+      p_status: nextStatus,
+      p_verification_status: decision,
+      p_verified_by: reviewer
+    });
+    if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data.length > 0) {
+      updatedRow = rpcRes.data[0];
+    } else if (rpcRes.error) {
+      if (typeof showToast === 'function') showToast(rpcRes.error.message);
+      return;
+    }
+  }
+
+  if (!updatedRow) {
+    const patch = {
+      payment_verification_status: decision,
+      payment_verified_by: reviewer,
+      payment_verified_at: verifiedAt,
+      updated_at: verifiedAt
+    };
+    if (decision === 'verified') {
+      patch.status = 'preparing';
+    }
+    const { data, error } = await client
+      .from('orders')
+      .update(patch)
+      .eq('id', orderId)
+      .select('id, status, payment_verification_status, payment_verified_by, payment_verified_at');
+
+    if (error || !Array.isArray(data) || data.length === 0) {
+      if (typeof showToast === 'function') {
+        showToast(error?.message || 'تعذر تحديث حالة الإيصال في قاعدة البيانات');
+      }
+      return;
+    }
+    updatedRow = data[0];
+  }
+
+  if (typeof state !== 'undefined' && Array.isArray(state.orders)) {
+    state.orders = state.orders.map((o) => {
+      const sameId = String(o.dbId || o.id) === String(orderId);
+      if (!sameId) return o;
+      return {
+        ...o,
+        status: updatedRow.status || nextStatus || o.status,
+        paymentVerificationStatus: updatedRow.payment_verification_status || decision,
+        payment_verification_status: updatedRow.payment_verification_status || decision,
+        paymentVerifiedBy: updatedRow.payment_verified_by || reviewer,
+        payment_verified_by: updatedRow.payment_verified_by || reviewer,
+        paymentVerifiedAt: updatedRow.payment_verified_at || verifiedAt,
+        payment_verified_at: updatedRow.payment_verified_at || verifiedAt
+      };
+    });
+  }
+
+  if (typeof showToast === 'function') {
+    showToast(decision === 'verified' ? 'تم اعتماد التحويل ونقل الطلب إلى قيد التجهيز' : 'تم رفض الإيصال');
+  }
+
+  if (typeof renderActiveScreen === 'function') {
+    renderActiveScreen();
+  }
+  window.loadAwsaPaymentsModuleData();
+}
         function renderActiveScreen() {
       const container = document.getElementById('workspace-content');
       if (!container || !state.currentUser) return;
       const isAr = state.lang === 'ar';
       const isGM = state.currentUser.role === ROLES.GENERAL_MANAGER;
+      const supportContainer = document.getElementById('customer-support-container');
+      const renderedSupportView = supportContainer?.querySelector('[data-support-language]');
+      if (
+        state.bottomTab === 'modules' &&
+        state.activeSubModule === 'customer_support' &&
+        renderedSupportView &&
+        renderedSupportView.dataset.supportLanguage === (isAr ? 'ar' : 'en')
+      ) {
+        return;
+      }
 
       if (isReviewsScreenActive()) {
         const existingBox = document.getElementById('awsa-product-reviews-container');
@@ -8591,6 +9327,7 @@ async function savePaymentChannelForm(e) {
       return null;
     }
 
+// Retained duplicate: this later declaration is the active, behavior-identical helper.
 function hasActiveReviewReplyInputFocus() {
       const active = document.activeElement;
       if (!active || !active.id) return false;
@@ -8728,10 +9465,11 @@ function ensureAwsaReviewConfirmModal() {
       if (document.getElementById('awsa-confirm-modal')) return;
       const wrapper = document.createElement('div');
       wrapper.innerHTML = `
-        <div id="awsa-confirm-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 p-4">
-          <div class="w-full max-w-sm rounded-3xl border border-[#D4AF37]/40 bg-[#141417] p-5 text-right text-[#F7F5F0] shadow-2xl">
+        <div id="awsa-confirm-modal" class="fixed inset-0 z-[1000000] hidden items-center justify-center bg-black/75 p-4" role="dialog" aria-modal="true" aria-labelledby="awsa-confirm-title" aria-describedby="awsa-confirm-message" dir="rtl">
+          <div id="awsa-confirm-card" class="w-full max-w-sm rounded-3xl border border-[#D4AF37]/50 bg-[#141417] p-5 text-right text-[#F7F5F0] shadow-2xl">
             <h3 id="awsa-confirm-title" class="text-base font-black text-[#D4AF37]">تأكيد الإجراء</h3>
             <p id="awsa-confirm-message" class="mt-2 text-xs sm:text-sm text-[#D6D1C4]">هل أنت متأكد من المتابعة؟</p>
+            <div id="awsa-confirm-meta" class="mt-3 hidden rounded-xl border border-white/10 bg-white/5 p-3 text-xs font-bold text-amber-200"></div>
             <div class="mt-5 flex items-center justify-end gap-2">
               <button id="awsa-confirm-cancel" type="button" class="rounded-2xl border border-white/15 px-4 py-2 text-xs font-bold text-[#E5E2DC] hover:bg-white/5">
                 لا، إلغاء
@@ -8746,47 +9484,109 @@ function ensureAwsaReviewConfirmModal() {
       document.body.appendChild(wrapper.firstElementChild);
     }
 
+    let awsaConfirmModalActive = false;
     window.awsaConfirmModal = function ({
       title = 'تأكيد الإجراء',
       message = 'هل أنت متأكد من المتابعة؟',
       okText = 'نعم، موافق',
-      cancelText = 'لا، إلغاء'
+      cancelText = 'لا، إلغاء',
+      meta = '',
+      type = 'edit',
+      onConfirm = null
     } = {}) {
+      if (awsaConfirmModalActive) return Promise.resolve(false);
       ensureAwsaReviewConfirmModal();
+      awsaConfirmModalActive = true;
       return new Promise((resolve) => {
         const modal = document.getElementById('awsa-confirm-modal');
+        const card = document.getElementById('awsa-confirm-card');
         const titleEl = document.getElementById('awsa-confirm-title');
         const msgEl = document.getElementById('awsa-confirm-message');
+        const metaEl = document.getElementById('awsa-confirm-meta');
         const okBtn = document.getElementById('awsa-confirm-ok');
         const cancelBtn = document.getElementById('awsa-confirm-cancel');
-        if (!modal || !titleEl || !msgEl || !okBtn || !cancelBtn) return resolve(false);
+        if (!modal || !card || !titleEl || !msgEl || !metaEl || !okBtn || !cancelBtn) {
+          awsaConfirmModalActive = false;
+          return resolve(false);
+        }
 
+        const isDelete = type === 'delete';
         titleEl.textContent = title;
         msgEl.textContent = message;
         okBtn.textContent = okText;
         cancelBtn.textContent = cancelText;
+        okBtn.disabled = false;
+        cancelBtn.disabled = false;
+        metaEl.textContent = meta;
+        metaEl.classList.toggle('hidden', !meta);
+        card.classList.toggle('border-rose-500/70', isDelete);
+        card.classList.toggle('border-[#D4AF37]/50', !isDelete);
+        titleEl.className = `text-base font-black ${isDelete ? 'text-rose-300' : 'text-[#D4AF37]'}`;
+        okBtn.className = `rounded-2xl px-4 py-2 text-xs font-black hover:opacity-90 disabled:cursor-wait disabled:opacity-60 ${
+          isDelete ? 'bg-rose-600 text-white' : 'bg-[#D4AF37] text-[#08080D]'
+        }`;
 
         modal.classList.remove('hidden');
         modal.classList.add('flex');
 
+        let isBusy = false;
+        let isSettled = false;
         const cleanup = (res) => {
+          if (isSettled) return;
+          isSettled = true;
           modal.classList.add('hidden');
           modal.classList.remove('flex');
           okBtn.removeEventListener('click', onOk);
           cancelBtn.removeEventListener('click', onCancel);
           modal.removeEventListener('click', onBackdrop);
+          document.removeEventListener('keydown', onKeyDown);
+          awsaConfirmModalActive = false;
           resolve(res);
         };
 
-        const onOk = () => cleanup(true);
-        const onCancel = () => cleanup(false);
+        const onOk = async () => {
+          if (isBusy) return;
+          if (typeof onConfirm !== 'function') {
+            cleanup(true);
+            return;
+          }
+          isBusy = true;
+          okBtn.disabled = true;
+          cancelBtn.disabled = true;
+          okBtn.textContent = state?.lang === 'en' ? 'Processing...' : 'جارٍ التنفيذ...';
+          try {
+            if (await onConfirm() === false) {
+              isBusy = false;
+              okBtn.disabled = false;
+              cancelBtn.disabled = false;
+              okBtn.textContent = okText;
+              return;
+            }
+            cleanup(true);
+          } catch (error) {
+            console.error('AWSA confirmation action failed:', error);
+            msgEl.textContent = error?.message || (state?.lang === 'en' ? 'The operation could not be completed.' : 'تعذر إكمال العملية.');
+            isBusy = false;
+            okBtn.disabled = false;
+            cancelBtn.disabled = false;
+            okBtn.textContent = okText;
+          }
+        };
+        const onCancel = () => {
+          if (!isBusy) cleanup(false);
+        };
         const onBackdrop = (e) => {
-          if (e.target === modal) cleanup(false);
+          if (!isBusy && e.target === modal) cleanup(false);
+        };
+        const onKeyDown = (e) => {
+          if (!isBusy && e.key === 'Escape') cleanup(false);
         };
 
         okBtn.addEventListener('click', onOk);
         cancelBtn.addEventListener('click', onCancel);
         modal.addEventListener('click', onBackdrop);
+        document.addEventListener('keydown', onKeyDown);
+        okBtn.focus();
       });
     };
 window.updateAwsaReviewStatus = async function (reviewId, nextStatus) {
@@ -12103,22 +12903,25 @@ function openFullscreenOrderDetails(orderId) {
       const canCancel = !isPosOrder && !['delivered', 'cancelled', 'returned'].includes(effectiveStatus) && !isReturnOrd;
       const canUpdateStatus = !isPosOrder && !['cancelled', 'returned'].includes(effectiveStatus) && !isReturnOrd;
 
-      const paymentMethod = String(ord.paymentMethod || ord.payment_method || 'cash').trim();
+      const paymentMethod = String(readOrderPaymentField(ord, ['paymentMethod', 'payment_method']) || 'cash').trim();
       const paymentMethodLower = paymentMethod.toLowerCase();
       const isCashPayment = ['cash', 'cod', 'cash_on_delivery', 'دفع عند الاستلام', 'كاش'].includes(paymentMethodLower);
-      const channelCode = String(ord.paymentChannelCode || ord.payment_channel_code || '').trim();
-      const paymentRef = String(ord.paymentReference || ord.payment_reference || '').trim();
+      const channelCode = resolveOrderPaymentChannelCode(ord);
+      const channelLabel = resolvePaymentChannelLabel(ord, channelCode, isAr);
+      const paymentRef = resolveOrderPaymentReference(ord);
+      logMissingTransferReference(ord, 'order-details');
       const receiptUrl = String(ord.paymentReceiptUrl || ord.payment_receipt_url || '').trim();
       const verifiedBy = String(ord.paymentVerifiedBy || ord.payment_verified_by || '').trim();
       const rawVer = String(ord.paymentVerificationStatus || ord.payment_verification_status || '').trim().toLowerCase();
       const verStatus = rawVer || (isCashPayment ? 'not_required' : 'pending_review');
+      const paymentRejectionReason = mapPaymentRejectionReasonLabel(ord.paymentRejectionReason || ord.payment_rejection_reason);
       const reviewTargetId = String(ord.dbId || ord.id || '').replace(/'/g, "\\'");
 
       const paymentLabelText = isCashPayment
         ? (isAr ? '💵 الدفع عند الاستلام (كاش)' : '💵 Cash on Delivery')
         : (isAr
-            ? `🏦 تحويل (${channelCode || paymentMethod || 'transfer'})`
-            : `🏦 Transfer (${channelCode || paymentMethod || 'transfer'})`);
+            ? `🏦 تحويل (${channelLabel || channelCode || paymentMethod || 'transfer'})`
+            : `🏦 Transfer (${channelLabel || channelCode || paymentMethod || 'transfer'})`);
 
       const verMetaMap = {
         pending_review: {
@@ -12144,7 +12947,7 @@ function openFullscreenOrderDetails(orderId) {
       };
       const verMeta = verMetaMap[verStatus] || verMetaMap.pending_review;
       const hasTransferEvidence = Boolean(channelCode || paymentRef || receiptUrl || verifiedBy || ['pending_review', 'verified', 'rejected'].includes(rawVer));
-      const hasPaymentDetails = !isCashPayment && hasTransferEvidence;
+      const hasPaymentDetails = Boolean(paymentRef || (!isCashPayment && hasTransferEvidence));
 
       document.getElementById('fulfillment-fullscreen-content').innerHTML = `
         <div class="space-y-6">
@@ -12201,7 +13004,7 @@ function openFullscreenOrderDetails(orderId) {
                 <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div class="p-2.5 rounded-xl bg-black/25">
                     <span class="text-muted block font-bold">${isAr ? 'طريقة / قناة الدفع' : 'Channel'}</span>
-                    <span class="font-black">${channelCode || paymentMethod || '—'}</span>
+                    <span class="font-black">${channelLabel || channelCode || paymentMethod || '—'}</span>
                   </div>
                   <div class="p-2.5 rounded-xl bg-black/25">
                     <span class="text-muted block font-bold">${isAr ? 'الرقم المرجعي' : 'Reference'}</span>
@@ -12212,6 +13015,12 @@ function openFullscreenOrderDetails(orderId) {
                     <span class="font-black">${verifiedBy || '—'}</span>
                   </div>
                 </div>
+                ${verStatus === 'rejected' ? `
+                  <div class="rounded-xl border border-rose-400/35 bg-rose-500/10 p-3 text-rose-100">
+                    <div class="font-black">${isAr ? 'سبب رفض الإيصال' : 'Receipt rejection reason'}</div>
+                    <div class="mt-1 font-bold">${escapeErpReviewHtml(paymentRejectionReason || (isAr ? 'لم يتم تحديد السبب' : 'No reason provided'))}</div>
+                  </div>
+                ` : ''}
                 ${receiptUrl ? `
                   <div class="space-y-2">
                     <a href="${receiptUrl}" target="_blank" rel="noopener" class="block overflow-hidden rounded-2xl border border-white/15">
@@ -12309,15 +13118,18 @@ function openFullscreenOrderDetails(orderId) {
       const ord = state.orders.find((o) => o.id === orderId);
       if (!ord) return;
 
-      const prevStatus = String(ord.status || 'pending').trim().toLowerCase();
       const nextStatus = String(newStatus || '').trim().toLowerCase();
       const isPosOrder = String(ord.source || '').trim().toLowerCase() === 'pos';
 
       const fulfillmentActiveStatuses = ['packing', 'ready', 'shipped', 'delivered', 'confirmed', 'preparing'];
       const cancelOrReturnStatuses = ['cancelled', 'canceled', 'returned', 'refunded'];
 
-      ord.status = newStatus;
-      ord.updatedAt = new Date().toISOString();
+      if (sb) {
+        if (!await updateOrderStatusInCloud(ord, nextStatus)) return;
+      } else {
+        ord.status = nextStatus;
+        ord.updatedAt = new Date().toISOString();
+      }
 
       // خصم المخزون لمرة واحدة عند بدء تجهيز/تأكيد/شحن/تسليم طلب المتجر (وليس فواتير الكاشير لأنها تُخصم مسبقاً)
       if (!isPosOrder && fulfillmentActiveStatuses.includes(nextStatus) && !ord.__stockDeducted) {
@@ -12342,7 +13154,6 @@ function openFullscreenOrderDetails(orderId) {
       }
 
       persistAppState();
-      await updateOrderStatusInCloud(ord, newStatus);
       renderActiveScreen();
       if (!document.getElementById('fulfillment-fullscreen-modal').classList.contains('hidden')) {
         openFullscreenOrderDetails(orderId);
@@ -16601,6 +17412,7 @@ function renderFinanceModule(isAr) {
       });
     }
 
+    // Retained duplicate: this later declaration is the active cloud-delete implementation.
     async function deleteHrEmployeeFromCloud(emp) {
       if (!emp || typeof emp !== 'object') return false;
 
@@ -18995,6 +19807,14 @@ let __awsaRealtimeInitTimer = null;
   .awsa-btn-ok {
     color: #ffffff;
   }
+  #erp-support-messages-box {
+    min-height: 0;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+  body.awsa-support-keyboard-open .bottom-nav-bar {
+    bottom: calc(0px - var(--awsa-support-keyboard-height, 0px)) !important;
+  }
   .awsa-confirm-box.is-delete .awsa-btn-ok {
     background: #dc2626;
   }
@@ -19106,9 +19926,14 @@ let __awsaRealtimeInitTimer = null;
     let erpSelectedCustomerKey = null;
     let erpMobileViewMode = 'list'; // 'list' | 'chat'
     let erpSupportChannel = null;
+    let erpSupportRealtimeClient = null;
+    let erpSupportRealtimeCleanup = Promise.resolve();
     let erpSupportSearchQuery = '';
     let isDeletingSupportChat = false;
     let erpSupportInitTimer = null;
+    let erpSupportLoadInFlight = false;
+    let erpSupportLoadQueued = false;
+    let erpSupportQueuedFeedback = false;
 
     function getErpSupportClient() {
       if (typeof getAwsaErpSupabaseClient === 'function') {
@@ -19121,6 +19946,19 @@ let __awsaRealtimeInitTimer = null;
       if (window.supabaseClient && typeof window.supabaseClient.from === 'function') return window.supabaseClient;
       if (window.supabase && typeof window.supabase.from === 'function') return window.supabase;
       return null;
+    }
+
+    function isErpSupportScreenActive() {
+      const erpView = document.getElementById('erp-view');
+      return Boolean(
+        typeof state !== 'undefined' &&
+        state.currentUser &&
+        state.bottomTab === 'modules' &&
+        state.activeSubModule === 'customer_support' &&
+        erpView &&
+        !erpView.classList.contains('hidden') &&
+        document.getElementById('customer-support-container')
+      );
     }
 
     function escapeErpSupportHtml(str) {
@@ -19364,6 +20202,30 @@ let __awsaRealtimeInitTimer = null;
       );
     }
 
+    function patchSupportChildren(container, html) {
+      const nextContainer = document.createElement('div');
+      nextContainer.innerHTML = html;
+      const nextNodes = Array.from(nextContainer.children);
+      const changedNodes = [];
+
+      nextNodes.forEach((nextNode, index) => {
+        const currentNode = container.children[index];
+        if (!currentNode) {
+          container.appendChild(nextNode);
+          changedNodes.push(nextNode);
+        } else if (currentNode.outerHTML !== nextNode.outerHTML) {
+          container.replaceChild(nextNode, currentNode);
+          changedNodes.push(nextNode);
+        }
+      });
+
+      while (container.children.length > nextNodes.length) {
+        container.removeChild(container.lastElementChild);
+      }
+
+      return changedNodes;
+    }
+
 function renderCustomerThreadsList() {
       const container = document.getElementById('erp-support-threads-list');
       if (!container) return;
@@ -19470,19 +20332,18 @@ function renderCustomerThreadsList() {
       ) + `|${isEn}|${erpSelectedCustomerKey}|${erpMobileViewMode}`;
 
       if (container.dataset.lastRenderSig !== nextThreadsSig) {
+        const changedRows = patchSupportChildren(container, nextThreadsHtml);
         container.dataset.lastRenderSig = nextThreadsSig;
-        container.innerHTML = nextThreadsHtml;
-
-        container.querySelectorAll('[data-select-customer]').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            window.selectErpSupportCustomer(btn.getAttribute('data-select-customer'));
+        changedRows.forEach((row) => {
+          const selectButton = row.querySelector('[data-select-customer]');
+          selectButton?.addEventListener('click', () => {
+            window.selectErpSupportCustomer(selectButton.getAttribute('data-select-customer'));
           });
-        });
 
-        container.querySelectorAll('[data-delete-customer]').forEach((btn) => {
-          btn.addEventListener('click', (e) => {
+          const deleteButton = row.querySelector('[data-delete-customer]');
+          deleteButton?.addEventListener('click', (e) => {
             e.stopPropagation();
-            window.deleteErpSupportCustomerChat(btn.getAttribute('data-delete-customer'));
+            window.deleteErpSupportCustomerChat(deleteButton.getAttribute('data-delete-customer'));
           });
         });
       }
@@ -19571,8 +20432,7 @@ function renderActiveCustomerConversation(threads = null) {
         const selectionStart = wasTypingReply ? replyInput.selectionStart : null;
         const selectionEnd = wasTypingReply ? replyInput.selectionEnd : null;
 
-        messagesEl.dataset.lastMsgSig = msgSig;
-        messagesEl.innerHTML = activeMsgs
+        const nextMessagesHtml = activeMsgs
           .map((msg) => {
             const isAdmin = msg.sender_role === 'admin';
             return `
@@ -19596,6 +20456,8 @@ function renderActiveCustomerConversation(threads = null) {
             `;
           })
           .join('');
+        patchSupportChildren(messagesEl, nextMessagesHtml);
+        messagesEl.dataset.lastMsgSig = msgSig;
 
         messagesEl.scrollTop = messagesEl.scrollHeight;
 
@@ -19637,6 +20499,11 @@ function renderActiveCustomerConversation(threads = null) {
     }
 
     window.loadErpSupportMessages = async function (showUpdatedFeedback = false) {
+      if (erpSupportLoadInFlight) {
+        erpSupportLoadQueued = true;
+        erpSupportQueuedFeedback = erpSupportQueuedFeedback || showUpdatedFeedback;
+        return;
+      }
       const client = getErpSupportClient();
       const refreshBtn = document.getElementById('erp-support-refresh-btn');
       if (refreshBtn && showUpdatedFeedback) {
@@ -19658,6 +20525,7 @@ function renderActiveCustomerConversation(threads = null) {
         return;
       }
 
+      erpSupportLoadInFlight = true;
       const activeEl = document.activeElement;
       const isTypingInSupport = !!(
         activeEl &&
@@ -19733,6 +20601,13 @@ function renderActiveCustomerConversation(threads = null) {
         if (refreshBtn) {
           refreshBtn.disabled = false;
           refreshBtn.style.opacity = '1';
+        }
+        erpSupportLoadInFlight = false;
+        if (erpSupportLoadQueued) {
+          const queuedFeedback = erpSupportQueuedFeedback;
+          erpSupportLoadQueued = false;
+          erpSupportQueuedFeedback = false;
+          setTimeout(() => window.loadErpSupportMessages(queuedFeedback), 0);
         }
       }
     };
@@ -19889,28 +20764,64 @@ function renderActiveCustomerConversation(threads = null) {
       }, delayMs);
     }
 
-    function subscribeErpSupportRealtime() {
-      const client = getErpSupportClient();
-      if (!client || typeof client.channel !== 'function') return;
+    function unsubscribeErpSupportRealtime() {
+      const channel = erpSupportChannel;
+      if (!channel) return erpSupportRealtimeCleanup;
 
-      if (erpSupportChannel) {
+      const client = erpSupportRealtimeClient;
+      erpSupportChannel = null;
+      erpSupportRealtimeClient = null;
+
+      erpSupportRealtimeCleanup = (async () => {
+        try {
+          const status = client && typeof client.removeChannel === 'function'
+            ? await client.removeChannel(channel)
+            : await channel.unsubscribe();
+          if (status !== 'ok') {
+            console.warn('Support realtime unsubscribe status:', status);
+          }
+        } catch (err) {
+          console.warn('Support realtime unsubscribe error:', err);
+        }
+      })();
+
+      return erpSupportRealtimeCleanup;
+    }
+
+    async function subscribeErpSupportRealtime() {
+      const client = getErpSupportClient();
+      if (!client || typeof client.channel !== 'function') {
+        await unsubscribeErpSupportRealtime();
         return;
       }
 
-      erpSupportChannel = client
-        .channel('erp-customer-support-live')
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'support_messages' },
-          () => {
-            scheduleSilentSupportReload(250);
-          }
-        )
-        .subscribe((status) => {
+      if (erpSupportChannel && erpSupportRealtimeClient === client) return;
+
+      await unsubscribeErpSupportRealtime();
+      await erpSupportRealtimeCleanup;
+      if (!isErpSupportScreenActive()) return;
+
+      try {
+        const channel = client
+          .channel('erp-customer-support-live')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'support_messages' },
+            () => {
+              scheduleSilentSupportReload(250);
+            }
+          );
+        erpSupportChannel = channel;
+        erpSupportRealtimeClient = client;
+        channel.subscribe((status) => {
           if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
             console.warn('Support realtime status:', status);
           }
         });
+      } catch (err) {
+        console.warn('Support realtime subscription error:', err);
+        await unsubscribeErpSupportRealtime();
+      }
     }
 
     window.renderCustomerSupportModuleHtml = function () {
@@ -19927,7 +20838,7 @@ function renderActiveCustomerConversation(threads = null) {
       }, 40);
 
       return `
-        <div style="display: flex; flex-direction: column; gap: 12px; padding-bottom: 76px;">
+        <div data-support-language="${isEn ? 'en' : 'ar'}" style="display: flex; flex-direction: column; gap: 12px; padding-bottom: 76px;">
           <div id="erp-support-top-header" class="jarir-card" style="border-radius: 22px; padding: 14px 16px; border: 1px solid rgba(212, 175, 55, 0.28); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
             <div style="display: flex; align-items: center; gap: 12px;">
               <div style="width: 44px; height: 44px; border-radius: 9999px; background: linear-gradient(135deg, #F0D27A, #D4AF37); color: #0B0B0D; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 900;">
@@ -20004,10 +20915,131 @@ function renderActiveCustomerConversation(threads = null) {
       `;
     };
 
+    const supportWorkspace = document.getElementById('workspace-content');
+    if (supportWorkspace && typeof MutationObserver === 'function') {
+      const erpView = document.getElementById('erp-view');
+      const supportScreenObserver = new MutationObserver(() => {
+        if (!isErpSupportScreenActive()) {
+          clearTimeout(erpSupportInitTimer);
+          clearTimeout(__awsaSupportReloadTimer);
+          __awsaSupportReloadTimer = null;
+          unsubscribeErpSupportRealtime();
+        }
+      });
+      supportScreenObserver.observe(supportWorkspace, { childList: true, subtree: true });
+      if (erpView) {
+        supportScreenObserver.observe(erpView, { attributes: true, attributeFilter: ['class'] });
+      }
+    }
+
     window.addEventListener('resize', positionSupportComposerAboveNav);
     document.addEventListener('click', () => {
       setTimeout(positionSupportComposerAboveNav, 60);
     });
+
+    let supportViewportBaseHeight = window.innerHeight;
+    let supportViewportSyncFrame = 0;
+    function syncSupportKeyboardLayout() {
+      const chatScreen = document.getElementById('erp-support-chat-screen');
+      const messagesBox = document.getElementById('erp-support-messages-box');
+      const replyForm = document.getElementById('erp-support-reply-form');
+      const replyInput = document.getElementById('erp-support-reply-input');
+      const viewport = window.visualViewport;
+      const isInputFocused = Boolean(replyInput && document.activeElement === replyInput);
+      const wasKeyboardOpen = document.body.classList.contains('awsa-support-keyboard-open');
+      const visibleHeight = viewport ? viewport.height + viewport.offsetTop : window.innerHeight;
+
+      if (!isInputFocused && !wasKeyboardOpen) {
+        supportViewportBaseHeight = Math.max(window.innerHeight, visibleHeight);
+        return;
+      }
+
+      const keyboardHeight = Math.max(0, supportViewportBaseHeight - visibleHeight);
+      const isActiveChat = Boolean(
+        chatScreen &&
+        erpMobileViewMode === 'chat' &&
+        erpSelectedCustomerKey &&
+        chatScreen.style.display !== 'none'
+      );
+      const keyboardOpen = isActiveChat && isInputFocused && keyboardHeight > 120;
+      document.documentElement.style.setProperty(
+        '--awsa-support-keyboard-height',
+        `${keyboardOpen ? keyboardHeight : 0}px`
+      );
+      document.body.classList.toggle('awsa-support-keyboard-open', keyboardOpen);
+
+      if (!keyboardOpen) {
+        if (chatScreen) {
+          chatScreen.style.position = '';
+          chatScreen.style.top = '';
+          chatScreen.style.right = '';
+          chatScreen.style.bottom = '';
+          chatScreen.style.left = '';
+          chatScreen.style.width = '';
+          chatScreen.style.height = '';
+          chatScreen.style.minHeight = '';
+          chatScreen.style.maxHeight = '';
+          chatScreen.style.zIndex = '';
+        }
+        if (messagesBox) {
+          messagesBox.style.height = '';
+          messagesBox.style.minHeight = '';
+          messagesBox.style.maxHeight = '';
+        }
+        positionSupportComposerAboveNav();
+        return;
+      }
+
+      if (!chatScreen || !messagesBox || !replyForm) return;
+      const visualBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      const composerBottom = Math.max(0, window.innerHeight - visualBottom);
+      const composerHeight = Math.max(62, Math.round(replyForm.getBoundingClientRect().height || 64));
+      const chatTop = Math.max(0, chatScreen.getBoundingClientRect().top);
+
+      chatScreen.style.position = 'fixed';
+      chatScreen.style.top = `${chatTop}px`;
+      chatScreen.style.right = '0';
+      chatScreen.style.bottom = `${composerBottom + composerHeight}px`;
+      chatScreen.style.left = '0';
+      chatScreen.style.width = 'auto';
+      chatScreen.style.height = 'auto';
+      chatScreen.style.minHeight = '0';
+      chatScreen.style.maxHeight = 'none';
+      chatScreen.style.zIndex = '45';
+      replyForm.style.setProperty('bottom', `${composerBottom}px`, 'important');
+      messagesBox.style.height = '';
+      messagesBox.style.minHeight = '0';
+      messagesBox.style.maxHeight = 'none';
+      messagesBox.scrollTop = messagesBox.scrollHeight;
+    }
+
+    function scheduleSupportKeyboardLayout() {
+      if (supportViewportSyncFrame) return;
+      supportViewportSyncFrame = requestAnimationFrame(() => {
+        supportViewportSyncFrame = 0;
+        syncSupportKeyboardLayout();
+      });
+    }
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', scheduleSupportKeyboardLayout, { passive: true });
+      window.visualViewport.addEventListener('scroll', scheduleSupportKeyboardLayout, { passive: true });
+    }
+    window.addEventListener('resize', scheduleSupportKeyboardLayout);
+    document.addEventListener('focusin', (event) => {
+      if (event.target?.id === 'erp-support-reply-input') {
+        setTimeout(scheduleSupportKeyboardLayout, 80);
+      }
+    });
+    document.addEventListener('focusout', (event) => {
+      if (event.target?.id === 'erp-support-reply-input') {
+        setTimeout(scheduleSupportKeyboardLayout, 120);
+      }
+    });
+    document.addEventListener('click', () => {
+      setTimeout(scheduleSupportKeyboardLayout, 90);
+    });
+    scheduleSupportKeyboardLayout();
   })();
     // =========================================================
 // وحدة اللوجستية والتوصيل - الجزء 1: التحميل والتنقل والمناديب
