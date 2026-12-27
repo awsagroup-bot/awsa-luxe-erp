@@ -1534,6 +1534,24 @@ async function syncStoreAndInvoiceToCloud() {
       return '';
     }
 
+    function getOrderCustomerCountry(order) {
+      return String(readOrderPaymentField(order, ['customerCountry', 'customer_country']) || '').trim();
+    }
+
+    function isInternationalOrder(order) {
+      const country = getOrderCustomerCountry(order).toLowerCase().replace(/\s+/g, ' ');
+      return Boolean(country && !['اليمن', 'الجمهورية اليمنية', 'yemen', 'republic of yemen', 'ye'].includes(country));
+    }
+
+    function renderInternationalShippingBadge(order, isAr = state.lang === 'ar', isLightSurface = false) {
+      const badgeClass = isLightSurface
+        ? 'bg-amber-100 text-amber-800 border border-amber-200'
+        : 'bg-amber-500/15 text-amber-300 border border-amber-500/30';
+      return isInternationalOrder(order)
+        ? `<span class="inline-flex items-center px-2 py-0.5 rounded-lg ${badgeClass} text-[10px] font-black">${isAr ? 'شحن دولي' : 'International Shipping'}</span>`
+        : '';
+    }
+
     function resolveOrderPaymentReference(order) {
       return String(readOrderPaymentField(order, [
         'paymentReference',
@@ -2470,6 +2488,7 @@ async function hydrateFromSupabase(options = {}) {
           customerName: o.customer_name || 'عميل المتجر',
           phone: o.customer_phone || '',
           address: o.customer_address || '',
+          customerCountry: o.customer_country || '',
           shippingMethod: o.source === 'pos' ? (isReturnOrder ? 'مرتجع كاشير' : 'نقطة بيع / كاشير') : 'طلب متجر إلكتروني',
           subtotal: dbSubtotal || itemsSum || resolvedTotalYer,
           discountAmount: Number(o.discount_amount) || 0,
@@ -5721,6 +5740,7 @@ async function loadStoreTrafficFromCloud(options = {}) {
         shipping_mode: 'free',
         fixed_shipping_fee: 0,
         free_shipping_threshold: 0,
+        international_shipping_fee: 5000,
         default_commission_type: 'percentage',
         default_commission_rate: 10,
         third_party_enabled: false,
@@ -7597,6 +7617,7 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
                           </span>
                         </div>
                         <div class="text-xs font-bold">${ord.customerName} ${ord.phone ? `• <span class="font-mono">${ord.phone}</span>` : ''} • ${formatStorePrice(ord.totalYer || 0, selectedCurr, isAr)}</div>
+                        ${ord.address || getOrderCustomerCountry(ord) ? `<div class="text-[11px] text-muted font-bold">${ord.address ? `${escapeErpReviewHtml(ord.address)}` : ''}${ord.address && getOrderCustomerCountry(ord) ? ' • ' : ''}${getOrderCustomerCountry(ord) ? `${isAr ? 'الدولة:' : 'Country:'} ${escapeErpReviewHtml(getOrderCustomerCountry(ord))} ${renderInternationalShippingBadge(ord, isAr)}` : ''}</div>` : ''}
                         ${itemsSummary ? `<div class="text-[11px] text-muted font-bold line-clamp-2">${itemsSummary}</div>` : ''}
                         ${paymentVerificationStatus === 'rejected' ? `
                           <div class="rounded-xl border border-rose-400/35 bg-rose-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-rose-100">
@@ -7811,10 +7832,58 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
       renderActiveScreen();
     }
 
+    async function deleteOrderFromSupabase(order) {
+      if (!sb) {
+        return { ok: false, error: new Error('Supabase client is unavailable') };
+      }
+
+      const directId = [order?.dbId, order?.id]
+        .map((value) => String(value || '').trim())
+        .find((value) => UUID_REGEX.test(value));
+      let orderUuid = directId || '';
+
+      if (!orderUuid) {
+        const orderNumber = String(order?.orderNumber || order?.order_number || order?.id || '').trim();
+        if (!orderNumber) {
+          return { ok: false, error: new Error('Order database ID and order number are missing') };
+        }
+
+        const { data, error } = await sb
+          .from('orders')
+          .select('id')
+          .eq('order_number', orderNumber)
+          .maybeSingle();
+        if (error) return { ok: false, error };
+        if (!data?.id || !UUID_REGEX.test(String(data.id))) {
+          return { ok: false, error: new Error('Could not resolve a valid database order ID') };
+        }
+        orderUuid = String(data.id);
+      }
+
+      const { error: itemsError } = await sb
+        .from('order_items')
+        .delete()
+        .eq('order_id', orderUuid);
+      if (itemsError) return { ok: false, error: itemsError };
+
+      const { data: deletedOrder, error: orderError } = await sb
+        .from('orders')
+        .delete()
+        .eq('id', orderUuid)
+        .select('id')
+        .maybeSingle();
+      if (orderError) return { ok: false, error: orderError };
+      if (!deletedOrder?.id) {
+        return { ok: false, error: new Error('No order row was deleted; verify the order ID and permissions') };
+      }
+
+      return { ok: true, error: null };
+    }
+
     async function deleteDeliveredOrder(orderId) {
       const isAr = state.lang === 'ar';
       const order = state.orders.find((o) => o.id === orderId);
-      if (!order || !['delivered', 'cancelled', 'returned'].includes(order.status)) return;
+      if (!order || !['delivered', 'completed', 'cancelled', 'returned'].includes(order.status)) return;
       if (String(order.source || '').trim().toLowerCase() === 'pos') {
         showToast(isAr ? 'لا يمكن حذف فواتير نقاط البيع المالية' : 'Financial POS invoices cannot be deleted', '⚠️');
         return;
@@ -7830,15 +7899,33 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
       });
       if (!confirmed) return;
 
+      try {
+        const result = await deleteOrderFromSupabase(order);
+        if (!result.ok) {
+          console.error('Supabase order deletion failed:', result.error);
+          const detail = result.error?.message;
+          showToast(
+            isAr
+              ? `تعذر حذف الطلب من قاعدة البيانات${detail ? `: ${detail}` : ''}`
+              : `Could not delete the order from the database${detail ? `: ${detail}` : ''}`,
+            '⚠️'
+          );
+          return;
+        }
+      } catch (error) {
+        console.error('Supabase order deletion exception:', error);
+        showToast(
+          isAr
+            ? `تعذر حذف الطلب من قاعدة البيانات: ${error?.message || 'تحقق من الاتصال والصلاحيات'}`
+            : `Could not delete the order from the database: ${error?.message || 'Check the connection and permissions'}`,
+          '⚠️'
+        );
+        return;
+      }
+
       state.orders = state.orders.filter((o) => o.id !== orderId);
       state.selectedDeliveredOrderIds = state.selectedDeliveredOrderIds.filter((id) => id !== orderId);
       persistAppState();
-      if (sb && order.dbId) {
-        try {
-          await sb.from('order_items').delete().eq('order_id', order.dbId);
-          await sb.from('orders').delete().eq('id', order.dbId);
-        } catch (e) {}
-      }
       renderActiveScreen();
       showToast(isAr ? `تم حذف السجل ${orderId}` : `Deleted record ${orderId}`, '🗑️');
     }
@@ -7847,7 +7934,7 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
       const isAr = state.lang === 'ar';
       const targets = state.orders.filter(
         (o) => String(o.source || '').trim().toLowerCase() !== 'pos' &&
-          ['delivered', 'cancelled', 'returned'].includes(o.status) &&
+          ['delivered', 'completed', 'cancelled', 'returned'].includes(o.status) &&
           state.selectedDeliveredOrderIds.includes(o.id)
       );
       const validIds = targets.map((o) => o.id);
@@ -7863,21 +7950,50 @@ async function recordStorefrontVisitToCloud(channel = 'storefront') {
       });
       if (!confirmed) return;
 
-      state.orders = state.orders.filter((o) => !validIds.includes(o.id));
-      state.selectedDeliveredOrderIds = [];
-      persistAppState();
-      if (sb) {
-        for (const t of targets) {
-          if (t.dbId) {
-            try {
-              await sb.from('order_items').delete().eq('order_id', t.dbId);
-              await sb.from('orders').delete().eq('id', t.dbId);
-            } catch (e) {}
+      const deletedIds = [];
+      const failed = [];
+      for (const target of targets) {
+        try {
+          const result = await deleteOrderFromSupabase(target);
+          if (result.ok) {
+            deletedIds.push(target.id);
+          } else {
+            console.error('Supabase selected order deletion failed:', result.error);
+            failed.push(result.error);
           }
+        } catch (error) {
+          console.error('Supabase selected order deletion exception:', error);
+          failed.push(error);
         }
       }
+
+      if (deletedIds.length === 0) {
+        const detail = failed[0]?.message;
+        showToast(
+          isAr
+            ? `تعذر حذف الطلبات المحددة من قاعدة البيانات${detail ? `: ${detail}` : ''}`
+            : `Could not delete the selected orders from the database${detail ? `: ${detail}` : ''}`,
+          '⚠️'
+        );
+        return;
+      }
+
+      state.orders = state.orders.filter((o) => !deletedIds.includes(o.id));
+      state.selectedDeliveredOrderIds = (Array.isArray(state.selectedDeliveredOrderIds) ? state.selectedDeliveredOrderIds : [])
+        .filter((id) => !deletedIds.includes(id));
+      persistAppState();
       renderActiveScreen();
-      showToast(isAr ? `تم حذف ${validIds.length} سجلات` : `Deleted ${validIds.length} records`, '🗑️');
+      if (failed.length > 0) {
+        const detail = failed[0]?.message;
+        showToast(
+          isAr
+            ? `تم حذف ${deletedIds.length} وتعذر حذف ${failed.length} من قاعدة البيانات${detail ? `: ${detail}` : ''}`
+            : `Deleted ${deletedIds.length}; ${failed.length} failed in the database${detail ? `: ${detail}` : ''}`,
+          '⚠️'
+        );
+      } else {
+        showToast(isAr ? `تم حذف ${deletedIds.length} سجلات` : `Deleted ${deletedIds.length} records`, '🗑️');
+      }
     }
 
 async function cancelOrderAction(orderId, event) {
@@ -8072,6 +8188,7 @@ async function refreshFulfillmentOrdersFromSource(btnEl = null) {
                 customerName: o.customer_name || 'عميل المتجر',
                 phone: o.customer_phone || '',
                 address: o.customer_address || '',
+                customerCountry: o.customer_country || '',
                 totalYer: Number(o.total_amount ?? o.subtotal ?? 0) || 0,
                 status: normalizedStatus,
                 createdAt: o.created_at ? String(o.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10),
@@ -8382,7 +8499,7 @@ function renderFulfillmentModule(isAr) {
                         <span class="text-[11px] text-muted font-bold whitespace-nowrap">🕒 ${ord.createdAt || ''}</span>
                       </div>
                       <div class="font-black text-sm sm:text-base truncate">${ord.customerName || ord.customer_name || ''} <span class="text-xs font-mono text-muted">(${ord.phone || ord.customerPhone || '—'})</span></div>
-                      <div class="text-xs text-muted truncate">📍 ${ord.address || '—'} • ${itemsCount} ${isAr ? 'قطع' : 'items'}</div>
+                      <div class="text-xs text-muted truncate">📍 ${ord.address || '—'}${getOrderCustomerCountry(ord) ? ` • ${isAr ? 'الدولة:' : 'Country:'} ${escapeErpReviewHtml(getOrderCustomerCountry(ord))}` : ''} ${renderInternationalShippingBadge(ord, isAr)} • ${itemsCount} ${isAr ? 'قطع' : 'items'}</div>
                       ${paymentRef ? `<div class="text-[11px] text-amber-300 font-bold truncate">🧾 ${isAr ? 'مرجع التحويل:' : 'Ref:'} ${paymentRef}</div>` : ''}
                       ${itemsPreview ? `<div class="text-[11px] jarir-accent-text font-bold truncate">🛍️ ${itemsPreview}</div>` : ''}
                     </div>
@@ -8424,56 +8541,8 @@ function renderFulfillmentModule(isAr) {
         return;
       }
 
-      if (typeof deleteDeliveredOrder === 'function') {
-        const beforeLen = ordersArr.length;
-        await deleteDeliveredOrder(primaryId);
-        const afterArr = Array.isArray(state.orders) ? state.orders : [];
-        const stillExists = afterArr.some((o) =>
-          [o.id, o.dbId, o.orderNumber, o.order_number]
-            .filter(Boolean)
-            .some((val) => String(val) === String(orderKey) || String(val) === String(primaryId))
-        );
-        if (!stillExists && afterArr.length !== beforeLen) {
-          return;
-        }
-      }
-
       if (!matched) return;
-      const confirmed = typeof askActionConfirmation === 'function'
-        ? await askActionConfirmation({
-            type: 'delete',
-            title: state.lang === 'ar' ? 'هل أنت متأكد من حذف الفاتورة؟' : 'Delete invoice?',
-            message: '',
-            meta: String(matched.orderNumber || matched.order_number || matched.id || ''),
-            confirmText: state.lang === 'ar' ? 'موافق' : 'Approve',
-            cancelText: state.lang === 'ar' ? 'إلغاء' : 'Cancel'
-          })
-        : confirm(state.lang === 'ar' ? 'تأكيد حذف الفاتورة؟' : 'Confirm delete?');
-      if (!confirmed) return;
-
-      const client = (typeof sb !== 'undefined' && sb)
-        ? sb
-        : (typeof getPayrollSupabaseClient === 'function' ? getPayrollSupabaseClient() : null);
-      const keys = [...new Set([matched.dbId, matched.id, matched.order_number, matched.orderNumber].filter(Boolean))];
-      if (client && typeof client.from === 'function') {
-        const table = (typeof DB_TABLES !== 'undefined' && DB_TABLES.ORDERS) ? DB_TABLES.ORDERS : 'orders';
-        for (const k of keys) {
-          const res = await client.from(table).delete().eq('id', k);
-          if (!res?.error) break;
-          await client.from(table).delete().eq('order_number', k);
-        }
-      }
-
-      const keySet = new Set(keys.map(String));
-      state.orders = (Array.isArray(state.orders) ? state.orders : []).filter((o) =>
-        ![o.id, o.dbId, o.orderNumber, o.order_number].filter(Boolean).some((v) => keySet.has(String(v)))
-      );
-      if (Array.isArray(state.selectedDeliveredOrderIds)) {
-        state.selectedDeliveredOrderIds = state.selectedDeliveredOrderIds.filter((id) => !keySet.has(String(id)));
-      }
-      if (typeof persistAppState === 'function') persistAppState();
-      if (typeof updateCashierRevenuesSummary === 'function') updateCashierRevenuesSummary();
-      if (typeof renderActiveScreen === 'function') renderActiveScreen();
+      await deleteDeliveredOrder(primaryId);
     }
 
     function isReviewsScreenActive() {
@@ -12518,6 +12587,8 @@ function renderFullscreenCustomerCheckout(invData) {
       const safeCustName = escapeHtmlAttr(safeInvData.customerName || '');
       const safeCustPhone = escapeHtmlAttr(safeInvData.phone || '');
       const safeCustAddress = escapeHtmlAttr(safeInvData.address || '');
+      const customerCountry = getOrderCustomerCountry(safeInvData);
+      const safeCustomerCountry = escapeErpReviewHtml(customerCountry);
       const safeTransferRef = escapeHtmlAttr(currentTransferRef);
       const safeTransferProvider = escapeHtmlAttr(currentTransferProvider);
       const safePaymentLabel = escapeHtmlAttr(currentPaymentLabel);
@@ -12709,6 +12780,7 @@ function renderFullscreenCustomerCheckout(invData) {
                 <div>
                   <span class="text-gray-500 font-bold block">${isAr ? 'العنوان:' : 'Address:'}</span>
                   <span class="font-black text-gray-900">${safeInvData.address || '—'}</span>
+                  ${customerCountry ? `<div class="mt-1 text-gray-600 font-bold">${isAr ? 'الدولة:' : 'Country:'} ${safeCustomerCountry} ${renderInternationalShippingBadge(safeInvData, isAr, true)}</div>` : ''}
                 </div>
               </div>
 
@@ -12801,6 +12873,7 @@ function renderFullscreenCustomerCheckout(invData) {
         customerName: ord.customerName || '',
         phone: ord.phone || '',
         address: ord.address || '',
+        customerCountry: getOrderCustomerCountry(ord),
         paymentLabel: ord.paymentLabel || (
           ord.paymentMethod === 'transfer'
             ? (isAr ? 'تحويل بنكي / محفظة' : 'Bank / Wallet Transfer')
@@ -12992,6 +13065,7 @@ function openFullscreenOrderDetails(orderId) {
               <div class="p-3 rounded-2xl jarir-subtle">
                 <span class="text-muted block font-bold">${isAr ? 'العنوان' : 'Address'}</span>
                 <span class="font-black text-sm">${ord.address || '—'}</span>
+                ${getOrderCustomerCountry(ord) ? `<div class="mt-1 text-muted font-bold">${isAr ? 'الدولة:' : 'Country:'} ${escapeErpReviewHtml(getOrderCustomerCountry(ord))} ${renderInternationalShippingBadge(ord, isAr)}</div>` : ''}
               </div>
             </div>
 
@@ -21051,6 +21125,7 @@ function getLogisticsState() {
       shipping_mode: 'free',
       fixed_shipping_fee: 0,
       free_shipping_threshold: 0,
+      international_shipping_fee: 5000,
       default_commission_type: 'percentage',
       default_commission_rate: 10,
       third_party_enabled: false,
@@ -22274,6 +22349,7 @@ async function saveLogisticsSettings(event) {
       const ibbTransferFreeEl = document.getElementById('log-set-ibb-transfer-free');
       const ibbCodFeeEl = document.getElementById('log-set-ibb-cod-fee');
       const outsideIbbFeeEl = document.getElementById('log-set-outside-ibb-fee');
+      const internationalShippingFeeEl = document.getElementById('log-set-international-shipping-fee');
       const outsideIbbCodEl = document.getElementById('log-set-outside-ibb-cod');
       const ibbKeywordsEl = document.getElementById('log-set-ibb-keywords');
 
@@ -22287,6 +22363,9 @@ async function saveLogisticsSettings(event) {
       const outsideIbbFeeRaw = outsideIbbFeeEl
         ? parseFloat(outsideIbbFeeEl.value)
         : Number(prevSettings.outside_ibb_fee ?? 2000);
+      const internationalShippingFeeRaw = internationalShippingFeeEl
+        ? parseFloat(internationalShippingFeeEl.value)
+        : Number(prevSettings.international_shipping_fee ?? 5000);
 
       const outsideIbbCodEnabled = outsideIbbCodEl
         ? Boolean(outsideIbbCodEl.checked)
@@ -22313,6 +22392,7 @@ async function saveLogisticsSettings(event) {
         ibb_transfer_free: ibbTransferFree,
         ibb_cod_fee: Number.isFinite(ibbCodFeeRaw) && ibbCodFeeRaw >= 0 ? ibbCodFeeRaw : 1000,
         outside_ibb_fee: Number.isFinite(outsideIbbFeeRaw) && outsideIbbFeeRaw >= 0 ? outsideIbbFeeRaw : 2000,
+        international_shipping_fee: Number.isFinite(internationalShippingFeeRaw) && internationalShippingFeeRaw >= 0 ? internationalShippingFeeRaw : 5000,
         outside_ibb_cod_enabled: outsideIbbCodEnabled,
         ibb_keywords: ibbKeywordsVal,
         updated_at: nowIso
@@ -22770,6 +22850,157 @@ function getHiddenLogisticsSettlementIds() {
       }
     }
 
+    function isLogisticsSettlementFinanciallyLinked(shipment, payoutOrders = []) {
+      const payoutStatus = String(shipment?.payout_status || '').trim().toLowerCase();
+      const shipmentStatus = String(shipment?.status || '').trim().toLowerCase();
+      const protectedStatuses = ['pending', 'pending_approval', 'approved', 'finance_approved', 'paid', 'settled', 'completed'];
+      const shipmentId = String(shipment?.id || '');
+      const linkedPayoutOrder = payoutOrders.some((order) =>
+        String(order?.id || '') === String(shipment?.payout_order_id || shipment?.payoutOrderId || '') ||
+        (Array.isArray(order?.shipment_ids) && order.shipment_ids.some((id) => String(id) === shipmentId))
+      );
+
+      return Boolean(
+        shipment?.is_settled ||
+        shipment?.settled_at ||
+        (shipmentStatus === 'delivered' && !shipment?.is_settled) ||
+        shipment?.payout_order_id ||
+        shipment?.payoutOrderId ||
+        protectedStatuses.includes(payoutStatus) ||
+        linkedPayoutOrder
+      );
+    }
+
+    async function deleteLogisticsSettlementRow(shipmentId) {
+      const idStr = String(shipmentId ?? '').trim();
+      if (!idStr) return;
+
+      const isAr = (typeof state !== 'undefined' && state?.lang) ? state.lang === 'ar' : true;
+      try {
+        const currentState = getLogisticsState();
+        const client = getLogisticsSupabaseClient();
+        if (!client || typeof client.from !== 'function') {
+          showLogisticsNotice('تعذر الاتصال بقاعدة البيانات؛ لم يتم حذف السجل', true);
+          return;
+        }
+
+        const isUuid = (value) =>
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(value || '').trim());
+        const logSupabaseFilter = (operation, table, column, operator, value) => {
+          console.info('[Logistics shipment delete filter]', { operation, table, column, operator, value });
+        };
+        const localShipments = Array.isArray(currentState.logisticsShipments)
+          ? currentState.logisticsShipments
+          : [];
+        const matchesIdentifier = (shipment) =>
+          ['id', 'dbId', 'shipment_id', 'tracking_number', 'waybill_number'].some(
+            (key) => String(shipment?.[key] || '').trim() === idStr
+          );
+        const localShipment = localShipments.find(matchesIdentifier);
+        const uuidCandidates = [idStr, localShipment?.id, localShipment?.dbId, localShipment?.shipment_id];
+        const shipmentUuid = uuidCandidates.find(isUuid);
+        const shipmentColumns = 'id, is_settled, settled_at, payout_status, payout_order_id, status, waybill_number';
+        let shipmentRow = null;
+
+        if (shipmentUuid) {
+          logSupabaseFilter('select', 'logistics_shipments', 'id', 'eq', shipmentUuid);
+          const { data, error } = await client
+            .from('logistics_shipments')
+            .select(shipmentColumns)
+            .eq('id', shipmentUuid)
+            .maybeSingle();
+          if (error) throw error;
+          shipmentRow = data;
+        }
+
+        if (!shipmentRow) {
+          const lookups = [
+            ['waybill_number', localShipment?.waybill_number],
+            ['waybill_number', idStr]
+          ];
+          const attemptedLookups = new Set();
+          for (const [column, value] of lookups) {
+            const lookupValue = String(value || '').trim();
+            const lookupKey = column + ':' + lookupValue;
+            if (!lookupValue || attemptedLookups.has(lookupKey)) continue;
+            attemptedLookups.add(lookupKey);
+
+            logSupabaseFilter('select', 'logistics_shipments', column, 'eq', lookupValue);
+            const { data, error } = await client
+              .from('logistics_shipments')
+              .select(shipmentColumns)
+              .eq(column, lookupValue)
+              .maybeSingle();
+            if (error) throw error;
+            if (data) {
+              shipmentRow = data;
+              break;
+            }
+          }
+        }
+
+        if (!shipmentRow) {
+          showLogisticsNotice('تعذر العثور على الشحنة بمعرّف UUID أو رقم بوليصة صالح؛ لم يتم إرسال طلب الحذف', true);
+          return;
+        }
+        const resolvedShipmentId = String(shipmentRow.id || '').trim();
+        if (!isUuid(resolvedShipmentId)) {
+          showLogisticsNotice('معرّف الشحنة في قاعدة البيانات ليس UUID صالحاً؛ لم يتم إرسال طلب الحذف', true);
+          return;
+        }
+
+        const localPayoutOrders = Array.isArray(currentState.courierPayoutOrders)
+          ? currentState.courierPayoutOrders
+          : [];
+        const shipment = {
+          ...localShipment,
+          ...shipmentRow
+        };
+
+        if (isLogisticsSettlementFinanciallyLinked(shipment, localPayoutOrders)) {
+          showLogisticsNotice('هذا السجل مرتبط بالمالية أو بأمر صرف ولا يمكن حذفه من هنا. يمكنك إخفاؤه من العرض فقط.', true);
+          return;
+        }
+
+        const confirmed = typeof askActionConfirmation === 'function'
+          ? await askActionConfirmation({
+              type: 'delete',
+              title: isAr ? 'تأكيد الحذف النهائي' : 'Confirm Permanent Deletion',
+              message: isAr
+                ? 'سيتم حذف سجل الشحنة نهائياً من النظام وقاعدة البيانات.'
+                : 'This shipment record will be permanently deleted from the system and database.',
+              meta: String(shipment.waybill_number || shipmentId),
+              confirmText: isAr ? 'حذف نهائي' : 'Delete Permanently',
+              cancelText: isAr ? 'إلغاء' : 'Cancel'
+            })
+          : window.confirm(isAr ? 'تأكيد الحذف النهائي لسجل الشحنة؟' : 'Permanently delete this shipment record?');
+        if (!confirmed) return;
+
+        logSupabaseFilter('delete', 'logistics_shipments', 'id', 'eq', resolvedShipmentId);
+        const { data: deletedShipment, error: deleteError } = await client
+          .from('logistics_shipments')
+          .delete()
+          .eq('id', resolvedShipmentId)
+          .select('id')
+          .maybeSingle();
+        if (deleteError) throw deleteError;
+        if (!deletedShipment?.id) {
+          throw new Error('لم يتم حذف سجل الشحنة؛ تحقق من المعرّف والصلاحيات');
+        }
+
+        currentState.logisticsShipments = (currentState.logisticsShipments || [])
+          .filter((item) =>
+            String(item?.id || '').trim() !== resolvedShipmentId &&
+            !matchesIdentifier(item)
+          );
+        if (typeof renderActiveScreen === 'function') renderActiveScreen();
+        showLogisticsNotice('تم حذف سجل الشحنة نهائياً', false);
+      } catch (err) {
+        console.error('Delete logistics settlement shipment error:', err);
+        showLogisticsNotice(`تعذر حذف السجل: ${err?.message || 'تحقق من الاتصال والصلاحيات'}`, true);
+      }
+    }
+
     async function hideLogisticsSettlementRow(shipmentId) {
       const idStr = String(shipmentId ?? '').trim();
       if (!idStr) return;
@@ -22866,6 +23097,12 @@ function renderLogisticsCouriersTab(couriers, shipments) {
         : '<div class="jarir-card" style="padding:24px;text-align:center;color:var(--log-muted);border-radius:16px;grid-column:1/-1;">لا يوجد مناديب مضافون حالياً في سجل الموارد البشرية</div>';
 
       const hiddenIds = new Set(typeof getHiddenLogisticsSettlementIds === 'function' ? getHiddenLogisticsSettlementIds() : []);
+      const buildSettlementActions = (shipment) => {
+        const safeId = escapeLogisticsHtml(shipment.id);
+        const deleteButton = '<button type="button" data-ship-id="' + safeId + '" onclick="deleteLogisticsSettlementRow(this.getAttribute(\x27data-ship-id\x27))" style="padding:5px 9px;border-radius:8px;background:rgba(239,68,68,0.14);color:#ef4444;border:1px solid rgba(239,68,68,0.35);font-size:11px;font-weight:800;cursor:pointer;" title="حذف نهائي">حذف</button>';
+        const hideButton = '<button type="button" data-ship-id="' + safeId + '" onclick="hideLogisticsSettlementRow(this.getAttribute(\x27data-ship-id\x27))" style="padding:5px 9px;border-radius:8px;background:rgba(148,163,184,0.14);color:var(--log-muted);border:1px solid var(--log-border);font-size:11px;font-weight:800;cursor:pointer;" title="إخفاء من العرض">إخفاء</button>';
+        return deleteButton + hideButton;
+      };
       const relevantList = safeShipments.filter((s) =>
         ['delivered', 'assigned', 'out_for_delivery'].includes(String(s?.status || '').toLowerCase()) &&
         !hiddenIds.has(String(s?.id ?? ''))
@@ -22896,8 +23133,8 @@ function renderLogisticsCouriersTab(couriers, shipments) {
               actionMain = '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="settleCourierShipment(this.getAttribute(\x27data-ship-id\x27))" style="padding:6px 12px;border-radius:8px;background:#16a34a;color:#fff;border:none;font-size:11px;font-weight:800;cursor:pointer;">تسوية الآن</button>';
             }
 
-            const deleteBtn = '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="hideLogisticsSettlementRow(this.getAttribute(\x27data-ship-id\x27))" style="padding:5px 9px;border-radius:8px;background:rgba(239,68,68,0.14);color:#ef4444;border:1px solid rgba(239,68,68,0.35);font-size:11px;font-weight:800;cursor:pointer;" title="إخفاء من العرض">حذف</button>';
-            const actionCell = '<div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">' + actionMain + deleteBtn + '</div>';
+            const settlementActions = buildSettlementActions(s);
+            const actionCell = '<div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">' + actionMain + settlementActions + '</div>';
 
             return '<tr style="border-bottom:1px solid var(--log-border);">' +
               '<td style="padding:10px;font-family:monospace;font-weight:800;color:var(--log-gold);">' + escapeLogisticsHtml(waybill) + '</td>' +
@@ -22935,7 +23172,7 @@ function renderLogisticsCouriersTab(couriers, shipments) {
               actionMain = '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="settleCourierShipment(this.getAttribute(\x27data-ship-id\x27))" style="padding:6px 10px;border-radius:8px;background:#16a34a;color:#fff;border:none;font-size:11px;font-weight:800;cursor:pointer;">تسوية الآن</button>';
             }
 
-            const deleteBtn = '<button type="button" data-ship-id="' + escapeLogisticsHtml(s.id) + '" onclick="hideLogisticsSettlementRow(this.getAttribute(\x27data-ship-id\x27))" style="padding:5px 10px;border-radius:8px;background:rgba(239,68,68,0.14);color:#ef4444;border:1px solid rgba(239,68,68,0.35);font-size:11px;font-weight:800;cursor:pointer;" title="إخفاء من العرض">حذف</button>';
+            const settlementActions = buildSettlementActions(s);
 
             return '<div style="background:var(--log-surface-2);border:1px solid var(--log-border);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:10px;">' +
               '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding-bottom:8px;border-bottom:1px solid var(--log-border);">' +
@@ -22948,7 +23185,7 @@ function renderLogisticsCouriersTab(couriers, shipments) {
                   '<span style="font-size:13px;font-weight:900;color:var(--log-text);">' + payout.toLocaleString() + ' ر.ي</span>' +
                   statusBadge +
                 '</div>' +
-                '<div style="display:inline-flex;align-items:center;gap:6px;">' + actionMain + deleteBtn + '</div>' +
+                '<div style="display:inline-flex;align-items:center;gap:6px;">' + actionMain + settlementActions + '</div>' +
               '</div>' +
             '</div>';
           }).join('')
@@ -23000,6 +23237,7 @@ function renderLogisticsSettingsTab() {
   const ibbTransferFree = s.ibb_transfer_free !== undefined ? Boolean(s.ibb_transfer_free) : true;
   const ibbCodFeeVal = escapeLogisticsHtml(Number(s.ibb_cod_fee ?? 1000));
   const outsideIbbFeeVal = escapeLogisticsHtml(Number(s.outside_ibb_fee ?? 2000));
+  const internationalShippingFeeVal = escapeLogisticsHtml(Number(s.international_shipping_fee ?? 5000));
   const outsideIbbCodEnabled = Boolean(s.outside_ibb_cod_enabled);
   const ibbKeywordsVal = escapeLogisticsHtml(
     String(s.ibb_keywords ?? 'محافظة إب,إب,اب,أب').trim() || 'محافظة إب,إب,اب,أب'
@@ -23026,6 +23264,8 @@ function renderLogisticsSettingsTab() {
         '<input type="number" step="0.01" id="log-set-ibb-cod-fee" value="' + ibbCodFeeVal + '" class="awsa-log-control" /></div>' +
         '<div><label class="awsa-log-label">رسوم التوصيل خارج إب (ر.ي)</label>' +
         '<input type="number" step="0.01" id="log-set-outside-ibb-fee" value="' + outsideIbbFeeVal + '" class="awsa-log-control" /></div>' +
+        '<div><label class="awsa-log-label">رسوم الشحن خارج اليمن (ر.ي)</label>' +
+        '<input type="number" min="0" step="0.01" id="log-set-international-shipping-fee" value="' + internationalShippingFeeVal + '" class="awsa-log-control" /></div>' +
       '</div>' +
       '<div style="margin-bottom:12px;">' +
         '<label class="awsa-log-label">كلمات/صيغ العنوان المعتمدة لإب (مفصولة بفاصلة)</label>' +
