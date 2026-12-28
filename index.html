@@ -744,6 +744,7 @@ async function purgeDemoRowsFromCloud() {
       carouselEnabled: true,
       promoBanners: [],
       promoVideos: [],
+      socialLinks: [],
       currencies: [...DEFAULT_CURRENCIES]
     };
 
@@ -2152,7 +2153,12 @@ async function hydrateFromSupabase(options = {}) {
       safeSupabaseQuery(sb.from('categories').select('*')),
       safeSupabaseQuery(sb.from('products').select('*')),
       safeSupabaseQuery(sb.from('erp_invoice_template').select('*').eq('id', 'default').maybeSingle()),
-      safeSupabaseQuery(sb.from('erp_store_settings').select('*').eq('id', 'default').maybeSingle()),
+      safeSupabaseQuery(
+        sb.from('erp_store_settings')
+          .select('id, store_name, store_logo, app_icon, carousel_enabled, currencies, promo_banners, promo_videos, support_phone, whatsapp_phone, about_store_ar, about_store_en, social_links, tiktok_url, facebook_url, instagram_url, snapchat_url')
+          .eq('id', 'default')
+          .maybeSingle()
+      ),
       safeSupabaseQuery(sb.from(DB_TABLES.STORE_BANNERS).select('*').order('sort_order', { ascending: true })),
       safeSupabaseQuery(sb.from(DB_TABLES.STAFF_USERS).select('*')),
       fetchErpOrders(),
@@ -2350,6 +2356,9 @@ async function hydrateFromSupabase(options = {}) {
       whatsappPhone: stRow.whatsapp_phone ?? prevSt.whatsappPhone ?? '',
       aboutStoreAr: stRow.about_store_ar ?? prevSt.aboutStoreAr ?? '',
       aboutStoreEn: stRow.about_store_en ?? prevSt.aboutStoreEn ?? '',
+      socialLinks: storeRes && !storeRes.error && storeRes.data
+        ? normalizeStoreSocialLinks(stRow.social_links, stRow)
+        : (Array.isArray(prevSt.socialLinks) ? prevSt.socialLinks : []),
       promoBanners: resolvedBanners,
       promoVideos: normalizedVideos,
       carouselEnabled: storeRes && !storeRes.error && storeRes.data ? (storeRes.data.carousel_enabled !== false) : (prevSt.carouselEnabled !== false),
@@ -5734,6 +5743,7 @@ async function loadStoreTrafficFromCloud(options = {}) {
       activeOrderModalId: null,
       activeHrEmployeeId: null,
       activeFinanceDetail: null,
+      financeSubView: 'home',
       financeEditingMode: false,
       logisticsTab: 'shipments',
       logisticsSettings: {
@@ -5988,6 +5998,8 @@ async function loadStoreTrafficFromCloud(options = {}) {
       if (!allowed.includes(modId)) return;
       state.activeSubModule = modId;
       state.bottomTab = 'modules';
+      if (modId === 'store_design') state.storeDesignPage = 'home';
+      if (modId === 'finance') state.financeSubView = 'home';
       if (modId === 'inventory') state.invSelectedCategory = null;
       if (modId === 'pos') state.posSelectedCategory = null;
       if (state.currentUser) {
@@ -6161,15 +6173,46 @@ function updateBottomNavActiveState() {
         const c = getAwsaErpSupabaseClient();
         if (c && typeof c.from === 'function') return c;
       }
-      if (typeof sb !== 'undefined' && sb && typeof sb.from === 'function') return sb;
-      if (typeof supabaseClient !== 'undefined' && supabaseClient && typeof supabaseClient.from === 'function') {
-        return supabaseClient;
-      }
-      if (typeof window !== 'undefined') {
-        if (window.sb && typeof window.sb.from === 'function') return window.sb;
-        if (window.supabaseClient && typeof window.supabaseClient.from === 'function') return window.supabaseClient;
-      }
       return null;
+    }
+
+    function normalizeStoreSocialLinks(rawLinks, settingsRow = {}) {
+      let links = rawLinks;
+      if (typeof links === 'string') {
+        try { links = JSON.parse(links); } catch (_) { links = []; }
+      }
+      if (!Array.isArray(links)) links = [];
+
+      const platforms = {
+        tiktok: { name: 'TikTok', legacyField: 'tiktok_url' },
+        facebook: { name: 'Facebook', legacyField: 'facebook_url' },
+        instagram: { name: 'Instagram', legacyField: 'instagram_url' },
+        snapchat: { name: 'Snapchat', legacyField: 'snapchat_url' },
+        youtube: { name: 'YouTube' },
+        x: { name: 'X/Twitter' },
+        telegram: { name: 'Telegram' },
+        other: { name: '' }
+      };
+      const normalized = links
+        .filter((link) => link && typeof link === 'object')
+        .map((link) => {
+          const platform = String(link.platform || '').toLowerCase();
+          const platformInfo = platforms[platform] || platforms.other;
+          return {
+            platform: platforms[platform] ? platform : 'other',
+            name: String(link.name || link.custom_name || platformInfo.name).trim(),
+            url: String(link.url || link.href || '').trim()
+          };
+        });
+
+      Object.keys(platforms).forEach((platform) => {
+        const legacyField = platforms[platform].legacyField;
+        const url = legacyField ? String(settingsRow[legacyField] || '').trim() : '';
+        if (url && !normalized.some((link) => link.platform === platform && link.url)) {
+          normalized.push({ platform, name: platforms[platform].name, url });
+        }
+      });
+      return normalized;
     }
 
     function isUuidLike(val) {
@@ -6233,6 +6276,8 @@ function updateBottomNavActiveState() {
 
       const safeCurrencies = Array.isArray(st.currencies) ? st.currencies : [];
       const safeVideos = Array.isArray(st.promoVideos) ? st.promoVideos : [];
+      const safeSocialLinks = normalizeStoreSocialLinks(st.socialLinks, st)
+        .filter((link) => link.url);
       const safeBanners = Array.isArray(st.promoBanners)
         ? st.promoBanners
             .filter((bn) => bn && String(bn.url || bn.image_url || '').trim() && !String(bn.url || bn.image_url || '').trim().startsWith('blob:'))
@@ -6268,6 +6313,11 @@ function updateBottomNavActiveState() {
         currencies: safeCurrencies,
         promo_banners: safeBanners,
         promo_videos: safeVideos,
+        social_links: safeSocialLinks,
+        tiktok_url: (safeSocialLinks.find((link) => link.platform === 'tiktok') || {}).url || null,
+        facebook_url: (safeSocialLinks.find((link) => link.platform === 'facebook') || {}).url || null,
+        instagram_url: (safeSocialLinks.find((link) => link.platform === 'instagram') || {}).url || null,
+        snapchat_url: (safeSocialLinks.find((link) => link.platform === 'snapchat') || {}).url || null,
         support_phone: st.supportPhone || st.support_phone || st.callPhone || null,
         whatsapp_phone: st.whatsappPhone || st.whatsapp_phone || null,
         about_store_ar: st.aboutStoreAr || st.about_store_ar || st.aboutStore || null,
@@ -6685,8 +6735,10 @@ function updateBottomNavActiveState() {
     async function saveStoreDesignSettingsForm(event) {
       event.preventDefault();
       const isAr = state.lang === 'ar';
-      const nameVal = (document.getElementById('sd-store-name').value || '').trim();
-      const carouselVal = document.getElementById('sd-carousel-enabled').checked;
+      const storeNameInput = document.getElementById('sd-store-name');
+      const carouselInput = document.getElementById('sd-carousel-enabled');
+      const nameVal = storeNameInput ? (storeNameInput.value || '').trim() : (state.storeSettings.storeName || '');
+      const carouselVal = carouselInput ? carouselInput.checked : state.storeSettings.carouselEnabled !== false;
 
       const confirmed = await askActionConfirmation({
         type: 'edit',
@@ -6827,31 +6879,372 @@ function updateBottomNavActiveState() {
       }
     };
 
+    window.openStoreDesignPage = function (page) {
+      const allowedPages = ['home', 'identity', 'currencies', 'promotions', 'support', 'social'];
+      state.storeDesignPage = allowedPages.includes(page) ? page : 'home';
+      renderActiveScreen();
+    };
+
+    const STORE_SOCIAL_PLATFORM_LABELS = {
+      tiktok: 'TikTok',
+      facebook: 'Facebook',
+      instagram: 'Instagram',
+      snapchat: 'Snapchat',
+      youtube: 'YouTube',
+      x: 'X/Twitter',
+      telegram: 'Telegram',
+      other: ''
+    };
+    let storeSocialDraft = { platform: 'tiktok', name: 'TikTok', url: '', editingIndex: null };
+
+    function resetStoreSocialDraft() {
+      storeSocialDraft = { platform: 'tiktok', name: 'TikTok', url: '', editingIndex: null };
+    }
+
+    function isValidStoreSocialLink(link) {
+      if (!link.url || (link.platform === 'other' && !link.name)) return false;
+      try {
+        return new URL(link.url).protocol === 'https:';
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function persistStoreSocialLinksToCloud(links) {
+      const normalizedLinks = links.map((link) => ({
+        platform: String(link.platform || 'other'),
+        name: String(link.name || '').trim(),
+        url: String(link.url || '').trim()
+      }));
+
+      const client = resolveStoreDesignSupabaseClient();
+      if (!client) throw new Error('Supabase client is unavailable');
+
+      const firstUrl = (platform) => (normalizedLinks.find((link) => link.platform === platform) || {}).url || null;
+      const { data, error } = await client.from('erp_store_settings').upsert({
+        id: 'default',
+        social_links: normalizedLinks,
+        tiktok_url: firstUrl('tiktok'),
+        facebook_url: firstUrl('facebook'),
+        instagram_url: firstUrl('instagram'),
+        snapchat_url: firstUrl('snapchat')
+      }, { onConflict: 'id' })
+        .select('id, social_links, tiktok_url, facebook_url, instagram_url, snapchat_url')
+        .single();
+      if (error) {
+        console.error('persistStoreSocialLinksToCloud Supabase error:', { error, data });
+        throw error;
+      }
+      if (!data || data.id !== 'default') {
+        const missingRowError = new Error('Social settings upsert did not return the default row');
+        console.error('persistStoreSocialLinksToCloud returned no row:', { error: missingRowError, data });
+        throw missingRowError;
+      }
+      console.log('persistStoreSocialLinksToCloud saved row:', data);
+      return data;
+    }
+
+    function applySavedStoreSocialSettings(savedRow) {
+      const savedLinks = normalizeStoreSocialLinks(savedRow.social_links, savedRow);
+      state.storeSettings = {
+        ...(state.storeSettings || DEFAULT_STORE_SETTINGS),
+        socialLinks: savedLinks,
+        tiktok_url: savedRow.tiktok_url ?? null,
+        facebook_url: savedRow.facebook_url ?? null,
+        instagram_url: savedRow.instagram_url ?? null,
+        snapchat_url: savedRow.snapchat_url ?? null
+      };
+      return savedLinks;
+    }
+
+    window.addStoreSocialLink = function () {
+      const link = {
+        platform: String(storeSocialDraft.platform || 'other'),
+        name: String(storeSocialDraft.name || '').trim(),
+        url: String(storeSocialDraft.url || '').trim()
+      };
+      if (!isValidStoreSocialLink(link)) {
+        const isAr = state.lang !== 'en';
+        showToast(isAr ? 'أدخل رابطاً كاملاً وآمناً يبدأ بـ https:// واسم المنصة الأخرى إن لزم' : 'Enter a complete https:// link and a custom platform name when needed', '⚠️');
+        return;
+      }
+      state.storeSettings = state.storeSettings || { ...DEFAULT_STORE_SETTINGS };
+      if (!Array.isArray(state.storeSettings.socialLinks)) state.storeSettings.socialLinks = [];
+      state.storeSettings.socialLinks.push(link);
+      resetStoreSocialDraft();
+      renderActiveScreen();
+    };
+
+    window.updateStoreSocialLink = function (field, value) {
+      if (!['name', 'url'].includes(field)) return;
+      storeSocialDraft[field] = value;
+    };
+
+    window.updateStoreSocialPlatform = function (platform) {
+      if (!Object.prototype.hasOwnProperty.call(STORE_SOCIAL_PLATFORM_LABELS, platform)) return;
+      storeSocialDraft.platform = platform;
+      storeSocialDraft.name = STORE_SOCIAL_PLATFORM_LABELS[platform];
+      renderActiveScreen();
+    };
+
+    window.editStoreSocialLink = function (idx) {
+      const link = state.storeSettings && state.storeSettings.socialLinks && state.storeSettings.socialLinks[idx];
+      if (!link) return;
+      storeSocialDraft = {
+        platform: link.platform || 'other',
+        name: String(link.name || ''),
+        url: String(link.url || ''),
+        editingIndex: idx
+      };
+      renderActiveScreen();
+    };
+
+    window.updateStoreSocialLinkInList = function () {
+      const links = state.storeSettings && state.storeSettings.socialLinks;
+      const idx = storeSocialDraft.editingIndex;
+      if (!Array.isArray(links) || idx === null || !links[idx]) return;
+      const updatedLink = {
+        platform: String(storeSocialDraft.platform || 'other'),
+        name: String(storeSocialDraft.name || '').trim(),
+        url: String(storeSocialDraft.url || '').trim()
+      };
+      if (!isValidStoreSocialLink(updatedLink)) {
+        const isAr = state.lang !== 'en';
+        showToast(isAr ? 'أدخل رابطاً كاملاً وآمناً يبدأ بـ https:// واسم المنصة الأخرى إن لزم' : 'Enter a complete https:// link and a custom platform name when needed', '⚠️');
+        return;
+      }
+      links[idx] = updatedLink;
+      resetStoreSocialDraft();
+      renderActiveScreen();
+    };
+
+    window.cancelStoreSocialLinkEdit = function () {
+      resetStoreSocialDraft();
+      renderActiveScreen();
+    };
+
+    window.removeStoreSocialLink = async function (idx) {
+      const links = state.storeSettings && state.storeSettings.socialLinks;
+      if (!Array.isArray(links) || !links[idx]) return;
+      const target = links[idx];
+      const platformLabel = STORE_SOCIAL_PLATFORM_LABELS[target.platform] || target.platform || (state.lang === 'en' ? 'Other platform' : 'منصة أخرى');
+      const displayName = String(target.name || platformLabel);
+      const isAr = state.lang !== 'en';
+      const confirmed = await askActionConfirmation({
+        type: 'delete',
+        variant: 'gold-delete',
+        title: isAr ? 'تأكيد حذف منصة التواصل' : 'Confirm Social Platform Deletion',
+        message: isAr ? 'سيتم حذف المنصة وحفظ التغيير فوراً. هل تريد المتابعة؟' : 'This platform will be deleted and the change saved immediately. Continue?',
+        meta: `${isAr ? 'المنصة' : 'Platform'}: ${platformLabel} | ${isAr ? 'الاسم' : 'Name'}: ${displayName} | ${isAr ? 'الرابط' : 'URL'}: ${target.url || '-'}`,
+        confirmText: isAr ? 'تأكيد الحذف' : 'Confirm Delete',
+        cancelText: isAr ? 'إلغاء' : 'Cancel'
+      });
+      if (!confirmed) return;
+
+      const nextLinks = links.filter((_, linkIdx) => linkIdx !== idx);
+      let savedRow;
+      try {
+        savedRow = await persistStoreSocialLinksToCloud(nextLinks);
+      } catch (error) {
+        console.error('removeStoreSocialLink error:', error);
+        showToast(isAr ? 'تعذر حذف المنصة من قاعدة البيانات. لم يتم تغيير القائمة.' : 'Failed to delete the platform from the database. The list was not changed.', '⚠️');
+        return;
+      }
+
+      state.storeSettings.socialLinks = applySavedStoreSocialSettings(savedRow);
+      if (storeSocialDraft.editingIndex === idx) resetStoreSocialDraft();
+      else if (storeSocialDraft.editingIndex !== null && storeSocialDraft.editingIndex > idx) storeSocialDraft.editingIndex--;
+      if (typeof persistAppState === 'function') persistAppState();
+      renderActiveScreen();
+      showToast(isAr ? 'تم حذف المنصة وحفظ التغيير بنجاح' : 'Platform deleted and saved successfully', '✅');
+    };
+
+    window.saveStoreSocialLinks = async function () {
+      const isAr = state.lang !== 'en';
+      const links = Array.isArray(state.storeSettings.socialLinks) ? state.storeSettings.socialLinks : [];
+      const normalizedLinks = links.map((link) => ({
+        platform: String(link.platform || 'other'),
+        name: String(link.name || '').trim(),
+        url: String(link.url || '').trim()
+      }));
+      const invalid = normalizedLinks.find((link) => !isValidStoreSocialLink(link));
+      if (invalid) {
+        showToast(isAr ? 'أدخل رابطاً كاملاً وآمناً يبدأ بـ https:// واسم المنصة الأخرى إن لزم' : 'Enter a complete https:// link and a custom platform name when needed', '⚠️');
+        return;
+      }
+
+      const confirmed = await askActionConfirmation({
+        type: 'edit',
+        title: isAr ? 'تأكيد حفظ مواقع التواصل' : 'Confirm Save Social Links',
+        message: isAr ? 'هل تريد حفظ روابط مواقع التواصل الاجتماعي؟' : 'Save these social media links?',
+        confirmText: isAr ? 'حفظ' : 'Save',
+        cancelText: isAr ? 'إلغاء' : 'Cancel'
+      });
+      if (!confirmed) return;
+
+      try {
+        const savedRow = await persistStoreSocialLinksToCloud(normalizedLinks);
+        state.storeSettings.socialLinks = applySavedStoreSocialSettings(savedRow);
+        if (typeof persistAppState === 'function') persistAppState();
+        renderActiveScreen();
+        showToast(isAr ? 'تم حفظ مواقع التواصل بنجاح' : 'Social links saved successfully', '✅');
+      } catch (error) {
+        console.error('saveStoreSocialLinks error:', error);
+        showToast(isAr ? 'تعذر حفظ مواقع التواصل، يرجى المحاولة مرة أخرى' : 'Failed to save social links', '⚠️');
+      }
+    };
+
+    function renderStoreSocialLinksEditor(isAr, storeSettings) {
+      const links = Array.isArray(storeSettings.socialLinks) ? storeSettings.socialLinks : [];
+      const draft = storeSocialDraft;
+      const platforms = [
+        ['tiktok', 'TikTok'], ['facebook', 'Facebook'], ['instagram', 'Instagram'],
+        ['snapchat', 'Snapchat'], ['youtube', 'YouTube'], ['x', 'X/Twitter'],
+        ['telegram', 'Telegram'], ['other', isAr ? 'منصة أخرى' : 'Other platform']
+      ];
+      return `
+        <section class="p-4 sm:p-5 rounded-2xl jarir-subtle space-y-4 border border-[#D4AF37]/35">
+          <div>
+            <h3 class="text-sm sm:text-base font-black jarir-accent-text">🌐 ${isAr ? 'روابط مواقع التواصل الاجتماعي' : 'Social Media Links'}</h3>
+            <p class="text-[11px] text-muted font-bold mt-1">${isAr ? 'أدخل الرابط الكامل الآمن لكل منصة. تتم مزامنة المنصات الأساسية مع الحقول القديمة.' : 'Enter a complete secure URL for each platform. Primary platforms stay synced to legacy fields.'}</p>
+          </div>
+          <div class="p-4 rounded-2xl jarir-card border border-[#D4AF37]/25 space-y-3">
+            <h4 class="text-xs font-black jarir-accent-text">${draft.editingIndex === null ? (isAr ? 'إضافة منصة جديدة' : 'Add a Platform') : (isAr ? 'تعديل المنصة' : 'Edit Platform')}</h4>
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+              <div class="md:col-span-3">
+                <label class="block text-[11px] font-extrabold mb-1">${isAr ? 'المنصة' : 'Platform'}</label>
+                <select onchange="updateStoreSocialPlatform(this.value)" class="w-full px-3 py-2.5 rounded-xl jarir-subtle text-xs font-bold">
+                  ${platforms.map(([value, label]) => `<option value="${value}" ${draft.platform === value ? 'selected' : ''}>${label}</option>`).join('')}
+                </select>
+              </div>
+              ${draft.platform === 'other' ? `
+              <div class="md:col-span-3">
+                <label class="block text-[11px] font-extrabold mb-1">${isAr ? 'الاسم الظاهر' : 'Display name'}</label>
+                <input type="text" value="${escapeHtmlAttr(draft.name || '')}" oninput="updateStoreSocialLink('name', this.value)"
+                  placeholder="${isAr ? 'اكتب اسم المنصة' : 'Enter platform name'}" class="w-full px-3 py-2.5 rounded-xl jarir-subtle text-xs font-bold" />
+              </div>
+              ` : ''}
+              <div class="${draft.platform === 'other' ? 'md:col-span-5' : 'md:col-span-8'}">
+                <label class="block text-[11px] font-extrabold mb-1">${isAr ? 'الرابط الكامل (https://...)' : 'Full URL (https://...)'}</label>
+                <input type="url" dir="ltr" value="${escapeHtmlAttr(draft.url || '')}" oninput="updateStoreSocialLink('url', this.value)"
+                  placeholder="https://..." class="w-full px-3 py-2.5 rounded-xl jarir-subtle text-xs font-bold" />
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" onclick="${draft.editingIndex === null ? 'addStoreSocialLink()' : 'updateStoreSocialLinkInList()'}"
+                class="jarir-primary-btn px-5 py-2.5 rounded-xl text-xs font-black">
+                ${draft.editingIndex === null ? `+ ${isAr ? 'إضافة إلى القائمة' : 'Add to List'}` : (isAr ? 'تحديث المنصة' : 'Update Platform')}
+              </button>
+              ${draft.editingIndex !== null ? `
+              <button type="button" onclick="cancelStoreSocialLinkEdit()" class="px-5 py-2.5 rounded-xl jarir-subtle text-xs font-black">
+                ${isAr ? 'إلغاء التعديل' : 'Cancel Edit'}
+              </button>
+              ` : ''}
+            </div>
+          </div>
+
+          <div class="space-y-3">
+            <h4 class="text-xs font-black jarir-accent-text">${isAr ? 'المنصات المضافة حالياً' : 'Current Platforms'}</h4>
+            ${links.map((link, idx) => `
+              <article class="p-4 rounded-2xl jarir-card border border-[#D4AF37]/25 space-y-3">
+                <div class="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div class="text-sm font-black">${escapeHtmlAttr(platforms.find(([value]) => value === link.platform)?.[1] || link.platform || (isAr ? 'منصة أخرى' : 'Other platform'))}</div>
+                    <div class="text-xs text-muted font-bold mt-1">${escapeHtmlAttr(link.name || (link.platform === 'other' ? '' : STORE_SOCIAL_PLATFORM_LABELS[link.platform] || ''))}</div>
+                  </div>
+                  <div class="flex gap-2">
+                    <button type="button" onclick="editStoreSocialLink(${idx})" class="px-3 py-2 rounded-xl jarir-subtle text-xs font-black jarir-accent-text">
+                      ${isAr ? 'تعديل' : 'Edit'}
+                    </button>
+                    <button type="button" onclick="removeStoreSocialLink(${idx})" class="px-3 py-2 rounded-xl bg-red-500/15 text-red-400 text-xs font-black">
+                      ${isAr ? 'حذف' : 'Delete'}
+                    </button>
+                  </div>
+                </div>
+                <div dir="ltr" class="text-xs font-mono break-all jarir-subtle rounded-xl p-3">${escapeHtmlAttr(link.url || '')}</div>
+              </article>
+            `).join('')}
+            ${links.length === 0 ? `<div class="py-6 text-center text-xs text-muted font-bold border border-dashed border-theme rounded-2xl">${isAr ? 'لم تتم إضافة منصات بعد' : 'No platforms added yet'}</div>` : ''}
+          </div>
+          <div class="flex justify-end">
+            <button type="button" onclick="saveStoreSocialLinks()" class="jarir-primary-btn px-6 py-3 rounded-2xl text-xs sm:text-sm font-black">
+              💾 ${isAr ? 'حفظ مواقع التواصل' : 'Save Social Links'}
+            </button>
+          </div>
+        </section>
+      `;
+    }
+
     function renderStoreDesignModule(isAr) {
       const st = state.storeSettings || DEFAULT_STORE_SETTINGS;
       const banners = Array.isArray(st.promoBanners) ? st.promoBanners : [];
       const videos = Array.isArray(st.promoVideos) ? st.promoVideos : [];
       const currencies = Array.isArray(st.currencies) ? st.currencies : [];
+      const page = state.storeDesignPage || 'home';
       const supportPhone = st.supportPhone || st.support_phone || st.callPhone || '';
       const whatsappPhone = st.whatsappPhone || st.whatsapp_phone || '';
       const aboutStoreAr = st.aboutStoreAr || st.about_store_ar || st.aboutStore || '';
       const aboutStoreEn = st.aboutStoreEn || st.about_store_en || '';
+      const pageTitles = {
+        identity: isAr ? 'الشعار والأيقونة والهوية' : 'Logo, Icon & Identity',
+        currencies: isAr ? 'العملات وأسعار الصرف' : 'Currencies & Exchange Rates',
+        promotions: isAr ? 'البنرات والعروض الترويجية' : 'Banners & Promotions',
+        support: isAr ? 'أرقام خدمة العملاء ونبذة عن المتجر' : 'Customer Support & About',
+        social: isAr ? 'مواقع التواصل الاجتماعي' : 'Social Media'
+      };
 
-      return `
-        <div class="space-y-5">
-          <div class="jarir-card rounded-3xl p-5 sm:p-7 space-y-6">
-            <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-theme">
+      if (page === 'home') {
+        const cards = [
+          { id: 'identity', icon: '✨', title: isAr ? 'الشعار والأيقونة والهوية' : 'Logo, Icon & Identity', desc: isAr ? 'اسم المتجر، شريط البنرات، شعار المجموعة وأيقونة التطبيق' : 'Store name, banner toggle, logo & app icon' },
+          { id: 'currencies', icon: '💱', title: isAr ? 'العملات وأسعار الصرف' : 'Currencies & Exchange Rates', desc: isAr ? 'إدارة العملات وأسعارها مقابل الريال اليمني' : 'Manage currencies and their YER exchange rates' },
+          { id: 'promotions', icon: '🎞️', title: isAr ? 'البنرات والعروض الترويجية' : 'Banners & Promotions', desc: isAr ? 'الصور ومقاطع الفيديو والنصوص الترويجية' : 'Promotional images, videos & text' },
+          { id: 'support', icon: '📞', title: isAr ? 'أرقام خدمة العملاء ونبذة عن المتجر' : 'Customer Support & About', desc: isAr ? 'أرقام الاتصال والواتساب ونبذة المتجر' : 'Support numbers, WhatsApp & store overview' },
+          { id: 'social', icon: '🌐', title: isAr ? 'مواقع التواصل الاجتماعي' : 'Social Media', desc: isAr ? 'إدارة روابط جميع المنصات الاجتماعية' : 'Manage links for all social platforms' }
+        ];
+        return `
+          <section class="space-y-5" dir="${isAr ? 'rtl' : 'ltr'}">
+            <header class="jarir-card rounded-3xl p-5 sm:p-7 flex flex-wrap items-center justify-between gap-4 border border-[#D4AF37]/35">
               <div>
-                <span class="text-xs font-extrabold jarir-accent-text uppercase">STOREFRONT DESIGN, MEDIA & CURRENCIES</span>
-                <h2 class="text-lg sm:text-2xl font-black">${isAr ? 'تصميم واجهة المتجر الإلكتروني والتطبيق والعملات' : 'Storefront Design, Media & Currencies'}</h2>
-                <p class="text-xs text-muted font-bold mt-0.5">${isAr ? 'تحكم في اسم المتجر، الشعار، الأيقونة، البنرات الترويجية، الفيديو، والعملات' : 'Manage store identity, banners, videos & currencies'}</p>
+                <span class="text-xs font-extrabold jarir-accent-text uppercase">STOREFRONT DESIGN</span>
+                <h2 class="text-xl sm:text-2xl font-black">${isAr ? 'تصميم واجهة المتجر الإلكتروني والتطبيق والعملات' : 'Storefront Design, App & Currencies'}</h2>
+                <p class="text-xs text-muted font-bold mt-1">${isAr ? 'اختر القسم الذي تريد إدارته' : 'Choose a section to manage'}</p>
               </div>
               <button type="button" onclick="openCustomerStorefront()" class="px-4 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] text-xs font-black jarir-accent-text">
                 🛍️ ${isAr ? 'معاينة المتجر والعملات' : 'Preview Storefront'}
               </button>
+            </header>
+            <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+              ${cards.map((card) => `
+                <button type="button" onclick="openStoreDesignPage('${card.id}')"
+                  class="jarir-card rounded-3xl p-5 sm:p-6 text-start border border-[#D4AF37]/30 hover:border-[#D4AF37] hover:shadow-lg transition min-h-40 flex flex-col gap-4">
+                  <span class="w-12 h-12 rounded-2xl jarir-accent-soft border border-[#D4AF37]/40 flex items-center justify-center text-2xl">${card.icon}</span>
+                  <span>
+                    <span class="block font-black text-base">${card.title}</span>
+                    <span class="block text-xs text-muted font-bold mt-1">${card.desc}</span>
+                  </span>
+                </button>
+              `).join('')}
+            </div>
+          </section>
+        `;
+      }
+
+      return `
+        <div class="space-y-5">
+          <div class="jarir-card rounded-3xl p-5 sm:p-7 space-y-6" dir="${isAr ? 'rtl' : 'ltr'}">
+            <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-theme">
+              <div>
+                <span class="text-xs font-extrabold jarir-accent-text uppercase">STOREFRONT DESIGN, MEDIA & CURRENCIES</span>
+                <h2 class="text-lg sm:text-2xl font-black">${pageTitles[page] || (isAr ? 'تصميم واجهة المتجر' : 'Storefront Design')}</h2>
+                <p class="text-xs text-muted font-bold mt-0.5">${isAr ? 'إدارة إعدادات هذا القسم بشكل مستقل' : 'Manage this section independently'}</p>
+              </div>
+              <button type="button" onclick="openStoreDesignPage('home')" class="px-4 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] text-xs font-black jarir-accent-text">
+                ← ${isAr ? 'رجوع إلى تصميم واجهة المتجر' : 'Back to Storefront Design'}
+              </button>
             </div>
 
             <form onsubmit="saveStoreDesignSettingsForm(event)" class="space-y-6">
+              ${page === 'identity' ? `
               <div class="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
                 <div class="md:col-span-7">
                   <label class="block text-xs font-extrabold mb-1.5">${isAr ? 'اسم المتجر / التطبيق الذي يظهر للعملاء *' : 'Store / App Display Name *'}</label>
@@ -6905,6 +7298,8 @@ function updateBottomNavActiveState() {
                 </div>
               </div>
 
+              ` : ''}
+              ${page === 'currencies' ? `
               <div class="p-4 sm:p-5 rounded-2xl jarir-subtle space-y-4 border border-[#D4AF37]/30">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -6980,6 +7375,8 @@ function updateBottomNavActiveState() {
                 </div>
               </div>
 
+              ` : ''}
+              ${page === 'promotions' ? `
               <div class="p-4 sm:p-5 rounded-2xl jarir-subtle space-y-3.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -7077,13 +7474,17 @@ function updateBottomNavActiveState() {
                 `}
               </div>
 
+              ` : ''}
+              ${['identity', 'currencies', 'promotions'].includes(page) ? `
               <div class="flex justify-end pt-2">
                 <button type="submit" class="jarir-primary-btn px-7 py-3.5 rounded-2xl text-sm font-black">
                   ✓ ${isAr ? 'حفظ تصميم واجهة المتجر والعملات' : 'Save Store Design & Currencies'}
                 </button>
               </div>
+              ` : ''}
             </form>
 
+            ${page === 'support' ? `
             <!-- بطاقة مستقلة: أرقام خدمة العملاء والواتساب والاتصال ونبذة عن المتجر -->
             <div class="p-4 sm:p-5 rounded-2xl jarir-subtle space-y-4 border border-[#D4AF37]/35">
               <div class="flex flex-wrap items-center justify-between gap-2">
@@ -7163,6 +7564,8 @@ function updateBottomNavActiveState() {
                 </button>
               </div>
             </div>
+            ` : ''}
+            ${page === 'social' ? renderStoreSocialLinksEditor(isAr, st) : ''}
           </div>
         </div>
       `;
@@ -13125,13 +13528,49 @@ function openFullscreenOrderDetails(orderId) {
               ${itemsArr.map((it) => {
                 const q = Math.max(1, parseInt(it.qty || it.quantity, 10) || 1);
                 const pr = Number(it.price ?? it.unit_price) || 0;
+                const itemName = String(it.nameAr || it.product_name || it.nameEn || '').trim();
+                const itemProduct = (Array.isArray(state.products) ? state.products : []).find((p) =>
+                  (it.productId || it.product_id) && String(p.id) === String(it.productId || it.product_id) ||
+                  (it.sku && String(p.sku || '').toLowerCase() === String(it.sku).toLowerCase()) ||
+                  (itemName && [p.nameAr, p.nameEn].some((name) => String(name || '').trim() === itemName))
+                );
+                const itemShadeName = String(it.shadeAr || it.shade_name || it.shadeEn || '').trim();
+                const itemShade = itemProduct && Array.isArray(itemProduct.shades)
+                  ? itemProduct.shades.find((shade) =>
+                    [shade.nameAr, shade.nameEn, shade.name_ar, shade.name_en].some((name) =>
+                      String(name || '').trim().toLowerCase() === itemShadeName.toLowerCase()
+                    )
+                  )
+                  : null;
+                const itemImage = String(it.thumb || (itemShade && (itemShade.thumb || itemShade.image)) ||
+                  (itemProduct && (itemProduct.thumb || itemProduct.image)) || '').trim();
+                const itemShadeHex = String(it.shadeHex || (itemShade && (itemShade.hex || itemShade.color)) || '').trim();
+                const safeShadeHex = /^#[0-9a-f]{3,8}$/i.test(itemShadeHex) ? itemShadeHex : '';
+                const itemTotal = Number(it.totalPrice ?? it.total_price);
+                const lineTotal = Number.isFinite(itemTotal) ? itemTotal : pr * q;
+                const displayName = isAr
+                  ? (it.nameAr || it.product_name || itemProduct?.nameAr || 'منتج')
+                  : (it.nameEn || it.product_name || itemProduct?.nameEn || it.nameAr || 'Product');
+                const displayShade = isAr
+                  ? (it.shadeAr || it.shade_name || itemShade?.nameAr || 'قياسي')
+                  : (it.shadeEn || it.shade_name || itemShade?.nameEn || 'Standard');
                 return `
-                  <div class="p-3 rounded-2xl jarir-subtle flex items-center justify-between gap-2 text-xs">
-                    <div>
-                      <span class="font-black">${isAr ? (it.nameAr || it.product_name) : (it.nameEn || it.product_name)}</span>
-                      <span class="text-muted font-bold ms-2">(${isAr ? (it.shadeAr || it.shade_name || 'قياسي') : (it.shadeEn || it.shade_name || 'Standard')}) × ${q}</span>
+                  <div dir="${isAr ? 'rtl' : 'ltr'}" class="p-2.5 sm:p-3 rounded-2xl jarir-subtle flex items-center gap-3 text-xs border border-[#D4AF37]/20">
+                    ${itemImage ? `
+                      <img src="${escapeErpReviewHtml(itemImage)}" alt="${escapeErpReviewHtml(displayName)}" onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden')" class="w-14 h-14 aspect-square rounded-xl object-cover border border-[#D4AF37]/40 shrink-0" />
+                      <div aria-hidden="true" class="hidden w-14 h-14 rounded-xl border border-[#D4AF37]/40 shrink-0 bg-black/30 flex items-center justify-center text-[#D4AF37] text-lg font-black">✦</div>
+                    ` : `
+                      <div aria-hidden="true" class="w-14 h-14 rounded-xl border border-[#D4AF37]/40 shrink-0 bg-black/30 flex items-center justify-center text-[#D4AF37] text-lg font-black">✦</div>
+                    `}
+                    <div class="min-w-0 flex-1">
+                      <div class="font-black text-sm leading-snug truncate">${escapeErpReviewHtml(displayName)}</div>
+                      <div class="mt-1 flex min-w-0 items-center gap-1.5 text-muted font-bold">
+                        ${safeShadeHex ? `<span aria-hidden="true" class="w-3 h-3 rounded-full border border-white/30 shrink-0" style="background-color:${safeShadeHex}"></span>` : ''}
+                        <span class="truncate">${escapeErpReviewHtml(displayShade)}</span>
+                        <span class="shrink-0 text-[#D4AF37]">× ${q}</span>
+                      </div>
                     </div>
-                    <span class="font-black jarir-accent-text">${formatYer(pr * q, isAr)}</span>
+                    <span class="shrink-0 text-sm sm:text-base font-black jarir-accent-text">${formatYer(lineTotal, isAr)}</span>
                   </div>
                 `;
               }).join('')}
@@ -15306,8 +15745,14 @@ async function handleFinanceCourierPayoutDecision(orderId, decision) {
 
     function switchFinanceTab(tab) {
       financeActiveTab = tab;
+      state.financeSubView = tab;
       renderActiveScreen();
     }
+
+    window.returnToFinanceHome = function () {
+      state.financeSubView = 'home';
+      renderActiveScreen();
+    };
 
     function openFinanceEntryModal(kind = 'expense') {
       financeModalKind = kind;
@@ -17109,6 +17554,10 @@ function renderFinanceModule(isAr) {
         .filter((o) => !isFinanceReturnOrder(o))
         .reduce((s, o) => s + Math.abs(Number(o.totalYer ?? o.total_yer ?? o.subtotal ?? 0) || 0), 0);
 
+      const discountsTotalYer = validOrders
+        .filter((o) => !isFinanceReturnOrder(o))
+        .reduce((s, o) => s + (Number(o.discountAmount ?? o.discount_amount) || 0), 0);
+
       const returnsTotalYer = validOrders
         .filter((o) => isFinanceReturnOrder(o))
         .reduce((s, o) => s + Math.abs(Number(o.totalYer ?? o.total_yer ?? o.subtotal ?? 0) || 0), 0);
@@ -17160,35 +17609,45 @@ function renderFinanceModule(isAr) {
       const pendingCourierPayoutsCount = courierPayoutOrdersList.filter(
         (o) => normalizeCourierPayoutOrderStatus(o.status) === 'pending_approval'
       ).length;
+      const financeSubView = ['home', 'overview', 'purchases', 'returns', 'debts', 'payroll_requests', 'marketer_payouts', 'courier_payouts']
+        .includes(state.financeSubView) ? state.financeSubView : 'home';
+      const financePageTitles = {
+        overview: isAr ? 'الملخص والمصروفات' : 'Overview & Expenses',
+        purchases: isAr ? 'المشتريات ومرتجع المشتريات' : 'Purchases & Returns',
+        returns: isAr ? 'سجل المرتجعات' : 'Returns Log',
+        debts: isAr ? 'المدينون والدائنون' : 'Debtors & Creditors',
+        payroll_requests: isAr ? 'طلبات صرف الرواتب' : 'Payroll Requests',
+        marketer_payouts: isAr ? 'عمولات المسوقات' : 'Marketer Commissions',
+        courier_payouts: isAr ? 'أوامر صرف المناديب' : 'Courier Payout Orders'
+      };
+      const financeCards = [
+        { id: 'overview', icon: '📊', title: isAr ? 'الملخص والمصروفات' : 'Overview & Expenses', desc: isAr ? 'ملخص الحركة المالية وسجل المصروفات' : 'Financial overview and expenses ledger', count: operatingExpensesList.length },
+        { id: 'purchases', icon: '🧾', title: isAr ? 'المشتريات ومرتجع المشتريات' : 'Purchases & Returns', desc: isAr ? 'فواتير المشتريات ومرتجعاتها' : 'Purchase invoices and returns', count: purchasesList.length },
+        { id: 'returns', icon: '↩️', title: isAr ? 'سجل المرتجعات' : 'Returns Log', desc: isAr ? 'فواتير المرتجعات المخصومة من الإيرادات' : 'Return invoices deducted from revenue', count: returnTransactions.length },
+        { id: 'debts', icon: '⚖️', title: isAr ? 'المدينون والدائنون' : 'Debtors & Creditors', desc: isAr ? 'متابعة الأرصدة والمدفوعات' : 'Track balances and payments', count: debtsList.length },
+        { id: 'payroll_requests', icon: '👥', title: isAr ? 'طلبات صرف الرواتب' : 'Payroll Requests', desc: isAr ? 'مراجعة طلبات صرف الرواتب' : 'Review payroll disbursement requests', count: pendingPayrollRunsCount },
+        { id: 'marketer_payouts', icon: '📣', title: isAr ? 'عمولات المسوقات' : 'Marketer Commissions', desc: isAr ? 'متابعة طلبات صرف العمولات' : 'Track marketer commission payouts', count: pendingPayoutsCount },
+        { id: 'courier_payouts', icon: '🚚', title: isAr ? 'أوامر صرف المناديب' : 'Courier Payout Orders', desc: isAr ? 'متابعة واعتماد أوامر صرف المناديب' : 'Review courier payout orders', count: pendingCourierPayoutsCount }
+      ];
 
       return `
-        <div class="space-y-4">
-          <div class="jarir-card rounded-3xl p-4 sm:p-6 flex flex-wrap items-center justify-between gap-3">
+        <section class="space-y-4" dir="${isAr ? 'rtl' : 'ltr'}">
+          <div class="jarir-card rounded-3xl p-4 sm:p-6 flex flex-wrap items-center justify-between gap-3 border border-[#D4AF37]/30">
             <div>
-              <h2 class="text-base sm:text-xl font-black">${isAr ? 'المالية والتقارير (العملة الأساسية: ريال يمني)' : 'Finance & Reports (Base Currency: YER)'}</h2>
-              <p class="text-[11px] sm:text-xs text-muted">${isAr ? 'المبيعات، المرتجعات، المصروفات والرواتب، المشتريات، والمدينون والدائنون' : 'Sales, returns, expenses, purchases & debts ledger'}</p>
+              <h2 class="text-base sm:text-xl font-black">${isAr ? 'المالية والتقارير' : 'Finance & Reports'}</h2>
+              <p class="text-[11px] sm:text-xs text-muted font-bold">${isAr ? 'العملة الأساسية: الريال اليمني / YER' : 'Base Currency: Yemeni Rial / YER'}</p>
             </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <button id="refresh-finance-data-btn" type="button" onclick="refreshFinanceDataFromSource(this)" class="px-3.5 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] font-black text-xs sm:text-sm flex items-center gap-1.5 transition">
+            <button id="refresh-finance-data-btn" type="button" onclick="refreshFinanceDataFromSource(this)" class="px-3.5 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] font-black text-xs sm:text-sm flex items-center gap-1.5 transition">
                 <span>↻</span>
                 <span>${isAr ? 'تحديث البيانات' : 'Sync'}</span>
-              </button>
-              <button type="button" onclick="openFinanceEntryModal('purchase')" class="px-4 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] font-black text-xs sm:text-sm">
-                + ${isAr ? 'مشتريات / مرتجع' : 'Purchase / Return'}
-              </button>
-              <button type="button" onclick="openFinanceEntryModal('expense')" class="jarir-primary-btn px-4 py-2.5 rounded-2xl text-xs sm:text-sm">
-                + ${isAr ? 'إضافة مصروف' : 'Add Expense'}
-              </button>
-              <button type="button" onclick="openFinanceEntryModal('debt')" class="px-4 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] font-black text-xs sm:text-sm">
-                + ${isAr ? 'إضافة دائن / مدين' : 'Add Debt'}
-              </button>
-            </div>
+            </button>
           </div>
 
           <div class="grid grid-cols-2 lg:grid-cols-6 gap-3">
             <div class="jarir-card rounded-2xl p-4">
               <div class="text-xs text-muted font-bold mb-1">${isAr ? 'إجمالي المبيعات (ر.ي)' : 'Gross Sales'}</div>
               <div class="text-base sm:text-lg font-black text-emerald-400">${formatYer(grossSalesYer, isAr)}</div>
+              ${discountsTotalYer > 0 ? `<div class="text-[10px] text-amber-400 font-bold mt-1">${isAr ? 'الخصومات:' : 'Discounts:'} ${formatYer(discountsTotalYer, isAr)}</div>` : ''}
             </div>
             <div class="jarir-card rounded-2xl p-4">
               <div class="text-xs text-muted font-bold mb-1">${isAr ? 'المرتجعات المخصومة' : 'Returns Deducted'}</div>
@@ -17226,21 +17685,42 @@ function renderFinanceModule(isAr) {
             </div>
           </div>
 
-          <div id="finance-subtabs-strip" data-awsa-drag-scroll="true"
-            onmousedown="if(event.button===0 && window.matchMedia && window.matchMedia('(pointer: fine)').matches){const el=this;const startX=event.clientX;const startScroll=el.scrollLeft;let moved=false;const onMove=(ev)=>{const dx=ev.clientX-startX;if(Math.abs(dx)>4){moved=true;el.scrollLeft=startScroll-dx;}};const onUp=()=>{document.removeEventListener('mousemove',onMove);document.removeEventListener('mouseup',onUp);if(moved){const block=(ce)=>{ce.preventDefault();ce.stopPropagation();};document.addEventListener('click',block,true);setTimeout(()=>document.removeEventListener('click',block,true),30);}};document.addEventListener('mousemove',onMove);document.addEventListener('mouseup',onUp);}"
-            class="flex items-center gap-2 overflow-x-auto no-scrollbar cursor-grab active:cursor-grabbing pb-1 select-none">
-            <button type="button" onclick="switchFinanceTab('overview')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'overview' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'الملخص والمصروفات' : 'Overview & Expenses'}</button>
-            <button type="button" onclick="switchFinanceTab('purchases')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'purchases' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'المشتريات ومرتجع المشتريات' : 'Purchases & Returns'} (${purchasesList.length})</button>
-            <button type="button" onclick="switchFinanceTab('returns')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'returns' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'سجل المرتجعات' : 'Returns Log'} (${returnTransactions.length})</button>
-            <button type="button" onclick="switchFinanceTab('debts')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'debts' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'المدينون والدائنون' : 'Debtors & Creditors'}</button>
-            <button type="button" onclick="switchFinanceTab('payroll_requests')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'payroll_requests' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'طلبات صرف الرواتب' : 'Payroll Requests'} (${pendingPayrollRunsCount})</button>
-            <button type="button" onclick="switchFinanceTab('marketer_payouts')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'marketer_payouts' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'عمولات المسوّقات' : 'Marketer Payouts'} (${pendingPayoutsCount})</button>
-            <button type="button" onclick="switchFinanceTab('courier_payouts')" class="px-4 py-2 rounded-2xl text-xs font-black shrink-0 ${financeActiveTab === 'courier_payouts' ? 'jarir-primary-btn' : 'jarir-card'}">${isAr ? 'أوامر صرف المناديب' : 'Courier Payouts'} (${pendingCourierPayoutsCount})</button>
-          </div>
+          ${financeSubView === 'home' ? `
+            <div id="finance-subtabs-strip" data-awsa-drag-scroll="true"
+              onmousedown="if(event.button===0 && window.matchMedia && window.matchMedia('(pointer: fine)').matches){const el=this;const startX=event.clientX;const startScroll=el.scrollLeft;let moved=false;const onMove=(ev)=>{const dx=ev.clientX-startX;if(Math.abs(dx)>4){moved=true;el.scrollLeft=startScroll-dx;}};const onUp=()=>{document.removeEventListener('mousemove',onMove);document.removeEventListener('mouseup',onUp);if(moved){const block=(ce)=>{ce.preventDefault();ce.stopPropagation();};document.addEventListener('click',block,true);setTimeout(()=>document.removeEventListener('click',block,true),30);}};document.addEventListener('mousemove',onMove);document.addEventListener('mouseup',onUp);}"
+              class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+              ${financeCards.map((card) => `
+                <button type="button" onclick="switchFinanceTab('${card.id}')"
+                  class="jarir-card rounded-3xl p-5 sm:p-6 text-start border border-[#D4AF37]/30 hover:border-[#D4AF37] hover:shadow-lg transition min-h-40 flex flex-col gap-4">
+                  <span class="flex w-full items-start justify-between gap-3">
+                    <span class="w-12 h-12 rounded-2xl bg-[#D4AF37]/10 border border-[#D4AF37]/40 flex items-center justify-center text-2xl">${card.icon}</span>
+                    <span class="px-2.5 py-1 rounded-xl border border-[#D4AF37]/25 bg-[#D4AF37]/10 text-xs font-black jarir-accent-text">${card.count}</span>
+                  </span>
+                  <span>
+                    <span class="block font-black text-base">${card.title}</span>
+                    <span class="block text-xs text-muted font-bold mt-1">${card.desc}</span>
+                  </span>
+                </button>
+              `).join('')}
+            </div>
+          ` : `
+            <div class="jarir-card rounded-3xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 border border-[#D4AF37]/30">
+              <h3 class="text-base sm:text-lg font-black jarir-accent-text">${financePageTitles[financeSubView]}</h3>
+              <button type="button" onclick="returnToFinanceHome()" class="px-4 py-2.5 rounded-2xl jarir-subtle hover:border-[#D4AF37] text-xs font-black jarir-accent-text">
+                ← ${isAr ? 'رجوع إلى المالية والتقارير' : 'Back to Finance & Reports'}
+              </button>
+            </div>
+          `}
 
+          ${financeSubView !== 'home' ? `
           ${financeActiveTab === 'overview' ? `
             <div class="jarir-card rounded-3xl p-4 sm:p-6 space-y-3">
-              <h3 class="text-sm sm:text-base font-black">${isAr ? 'سجل المصروفات والتكاليف' : 'Expenses & Costs Ledger'}</h3>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-sm sm:text-base font-black">${isAr ? 'سجل المصروفات والتكاليف' : 'Expenses & Costs Ledger'}</h3>
+                <button type="button" onclick="openFinanceEntryModal('expense')" class="jarir-primary-btn px-3.5 py-2 rounded-xl text-xs font-black">
+                  + ${isAr ? 'إضافة مصروف' : 'Add Expense'}
+                </button>
+              </div>
               ${operatingExpensesList.length === 0 ? `
                 <div class="py-8 text-center text-xs text-muted font-bold">${isAr ? 'لا توجد مصروفات مسجلة حالياً' : 'No expenses recorded'}</div>
               ` : operatingExpensesList.map((exp) => {
@@ -17261,7 +17741,7 @@ function renderFinanceModule(isAr) {
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <h3 class="text-sm sm:text-base font-black">${isAr ? 'سجل فواتير المشتريات ومرتجع المشتريات' : 'Purchases & Purchase Returns Ledger'}</h3>
                 <button type="button" onclick="openFinanceEntryModal('purchase')" class="jarir-primary-btn px-3.5 py-2 rounded-xl text-xs font-black">
-                  + ${isAr ? 'تسجيل فاتورة / مرتجع' : 'New Entry'}
+                  + ${isAr ? 'مشتريات / مرتجع' : 'Purchase / Return'}
                 </button>
               </div>
               ${purchasesList.length === 0 ? `
@@ -17314,7 +17794,12 @@ function renderFinanceModule(isAr) {
             </div>
           ` : financeActiveTab === 'debts' ? `
             <div class="jarir-card rounded-3xl p-4 sm:p-6 space-y-3">
-              <h3 class="text-sm sm:text-base font-black">${isAr ? 'سجل المدينين والدائنين' : 'Debtors & Creditors'}</h3>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-sm sm:text-base font-black">${isAr ? 'سجل المدينين والدائنين' : 'Debtors & Creditors'}</h3>
+                <button type="button" onclick="openFinanceEntryModal('debt')" class="jarir-primary-btn px-3.5 py-2 rounded-xl text-xs font-black">
+                  + ${isAr ? 'إضافة دائن / مدين' : 'Add Debt'}
+                </button>
+              </div>
               ${debtsList.length === 0 ? `
                 <div class="py-8 text-center text-xs text-muted font-bold">${isAr ? 'لا توجد قيود ديون حالياً' : 'No debt records'}</div>
               ` : debtsList.map((d) => {
@@ -17348,7 +17833,8 @@ function renderFinanceModule(isAr) {
               }).join('')}
             </div>
           ` : financeActiveTab === 'payroll_requests' ? renderFinancePayrollRequestsTab(isAr) : financeActiveTab === 'courier_payouts' ? renderFinanceCourierPayoutsTab(isAr) : renderFinanceMarketerPayoutsTab(isAr)}
-        </div>
+          ` : ''}
+        </section>
       `;
     }
                 // =========================================================
@@ -19895,6 +20381,20 @@ let __awsaRealtimeInitTimer = null;
   .awsa-confirm-box.is-delete .awsa-btn-ok:hover {
     background: #b91c1c;
   }
+  .awsa-confirm-box.is-gold-delete {
+    border-color: #D4AF37;
+  }
+  .awsa-confirm-box.is-gold-delete .awsa-confirm-icon {
+    background: rgba(212, 175, 55, 0.18);
+    color: #D4AF37;
+  }
+  .awsa-confirm-box.is-gold-delete .awsa-btn-ok {
+    background: #D4AF37;
+    color: #18181b;
+  }
+  .awsa-confirm-box.is-gold-delete .awsa-btn-ok:hover {
+    background: #e6c45b;
+  }
   .awsa-confirm-box.is-edit .awsa-btn-ok {
     background: #d97706;
   }
@@ -19949,8 +20449,9 @@ let __awsaRealtimeInitTimer = null;
         return;
       }
 
-      box.classList.remove('is-delete', 'is-edit');
+      box.classList.remove('is-delete', 'is-edit', 'is-gold-delete');
       box.classList.add(type === 'delete' ? 'is-delete' : 'is-edit');
+      if (options.variant === 'gold-delete') box.classList.add('is-gold-delete');
 
       icon.textContent = type === 'delete' ? '🗑️' : '✏️';
       titleEl.textContent = options.title || (type === 'delete'
